@@ -177,6 +177,10 @@ elif cmd == "hosts":
 elif cmd == "client":
     dump({"clients": host["clients"]})
 elif cmd == "do" or (len(filtered) >= 2 and filtered[1] == "do"):
+    # Real `rex do` prints a banner to stderr when listening for events.
+    # Writing to stderr catches regressions like passing Stdio::piped() to `.status()`.
+    sys.stderr.write("listening: 2 handlers; Ctrl-C to stop\n")
+    sys.stderr.flush()
     payload = None
     if "--args" in filtered:
         payload = json.loads(filtered[filtered.index("--args") + 1])

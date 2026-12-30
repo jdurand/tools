@@ -654,7 +654,7 @@ async fn watch_remote_picker(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .status()
         .await
         .with_context(|| format!("failed to launch watcher via {binary}"))?;
