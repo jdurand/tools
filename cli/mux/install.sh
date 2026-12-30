@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build mux from this checkout and install it with the same swap the release
 # installer uses: keep <name>.prev, write a temp file, chmod, mv.
-#   tools/cli/mux/install.sh
-#   PREFIX=$HOME/.local/bin tools/cli/mux/install.sh
+#   cli/mux/install.sh
+#   PREFIX=$HOME/.local/bin cli/mux/install.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local/bin}"

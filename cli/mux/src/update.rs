@@ -16,7 +16,7 @@ pub const TOOL: Tool = Tool {
     tag_prefix: "mux-v",
     binary: "mux-session-manager",
     owner: "jdurand",
-    repo: "dotfiles",
+    repo: "tools",
     user_agent: concat!("mux-session-manager/", env!("CARGO_PKG_VERSION")),
     example_version: "0.1.0",
 };
@@ -120,7 +120,7 @@ fn parse_update_flags(args: &[String]) -> Result<UpdateCommand, String> {
 pub fn help_text() -> String {
     format!(
         "usage: {} update [--check] [--version VER] [--force]\n\n\
-         Download and install a mux release from GitHub. The public jdurand/dotfiles\n\
+         Download and install a mux release from GitHub. The public jdurand/tools\n\
          repo needs no token. --check prints the running and latest versions.\n\
          Set {OPT_OUT}=1 to hide the startup notice.",
         invoked_name()

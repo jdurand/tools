@@ -1,11 +1,11 @@
 #!/bin/sh
 # Install a pre-built mux release from GitHub. No Rust toolchain and no clone.
-#   curl -fsSL https://raw.githubusercontent.com/jdurand/dotfiles/main/tools/cli/mux/install-release.sh | sh
-#   tools/cli/mux/install-release.sh
-#   tools/cli/mux/install-release.sh --version 0.1.0
-#   PREFIX=$HOME/bin tools/cli/mux/install-release.sh
+#   curl -fsSL https://raw.githubusercontent.com/jdurand/tools/main/cli/mux/install-release.sh | sh
+#   cli/mux/install-release.sh
+#   cli/mux/install-release.sh --version 0.1.0
+#   PREFIX=$HOME/bin cli/mux/install-release.sh
 #
-# The public jdurand/dotfiles repo needs no token. The archive is checked
+# The public jdurand/tools repo needs no token. The archive is checked
 # against SHA256SUMS before anything is unpacked. An existing binary is kept as
 # <name>.prev when the bytes differ, then the new file is written to a temp
 # name in PREFIX and moved into place. Copying over a running binary in place
@@ -15,7 +15,7 @@
 # INSTALL_RELEASE_SOURCE_ONLY=1 (define functions and return).
 set -eu
 
-REPO="jdurand/dotfiles"
+REPO="jdurand/tools"
 API="${MUX_GITHUB_API:-https://api.github.com}"
 DOWNLOAD_BASE="${MUX_GITHUB_DOWNLOAD:-https://github.com/${REPO}/releases/download}"
 TOOL="mux"
@@ -36,7 +36,7 @@ usage() {
   cat <<'EOF'
 usage: install-release.sh [--version VER]
 
-Install mux-session-manager from a GitHub Release on jdurand/dotfiles.
+Install mux-session-manager from a GitHub Release on jdurand/tools.
 Also installs mux and tmux-session-manager as aliases. Later upgrades are
 `mux update`.
 
@@ -300,7 +300,7 @@ if want:
 
 stable = [c for c in cands if not c[0].get("prerelease")]
 if not stable:
-    sys.stderr.write("error: no mux release found on jdurand/dotfiles (tags look like mux-v0.1.0). Nothing was installed\n")
+    sys.stderr.write("error: no mux release found on jdurand/tools (tags look like mux-v0.1.0). Nothing was installed\n")
     sys.exit(1)
 print(max(stable, key=lambda c: key(c[2]))[1])
 PY

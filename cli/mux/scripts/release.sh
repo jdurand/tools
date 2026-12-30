@@ -12,13 +12,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REPO="$(cd "$ROOT/../../.." && pwd)"
+REPO="$(cd "$ROOT/../.." && pwd)"
 MANIFEST="$ROOT/Cargo.toml"
 LOCKFILE="$ROOT/Cargo.lock"
 CHANGELOG="$ROOT/CHANGELOG.md"
 RP_MANIFEST="$REPO/.release-please-manifest.json"
 RP_CONFIG="$REPO/release-please-config.json"
-UPDATE_CRATE="$REPO/tools/lib/update"
+UPDATE_CRATE="$REPO/lib/update"
 TAG_PREFIX="mux-v"
 REMOTE="${RELEASE_REMOTE:-origin}"
 
@@ -192,7 +192,7 @@ run_checks() {
     info "SKIP_CHECKS=1: skipping cargo test and clippy"
     return
   fi
-  info "running cargo test and clippy for mux and tools/lib/update"
+  info "running cargo test and clippy for mux and lib/update"
   (cd "$ROOT" && cargo test --locked)
   (cd "$ROOT" && cargo clippy --locked --all-targets -- -D warnings)
   (cd "$UPDATE_CRATE" && cargo test --locked)
@@ -211,11 +211,11 @@ sync_release_please() {
 import json, pathlib, re, sys
 manifest_path, config_path, ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
-manifest["tools/cli/mux"] = ver
+manifest["cli/mux"] = ver
 manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 if config_path.exists():
     config = json.loads(config_path.read_text())
-    pkg = config.get("packages", {}).get("tools/cli/mux", {})
+    pkg = config.get("packages", {}).get("cli/mux", {})
     pin = pkg.get("release-as")
     if isinstance(pin, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin):
         pin_parts = tuple(int(part) for part in pin.split("."))

@@ -966,11 +966,11 @@ mod tests {
     fn inspect_cwd_does_not_need_a_block_call() {
         let inspect = serde_json::json!({
             "session_id": "session:1",
-            "cwd": "file:///Users/jim/src/dotfiles"
+            "cwd": "file:///Users/user/src/dotfiles"
         });
         assert_eq!(
             path_from_inspect(&inspect).as_deref(),
-            Some("/Users/jim/src/dotfiles")
+            Some("/Users/user/src/dotfiles")
         );
     }
 

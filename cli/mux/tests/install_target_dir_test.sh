@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # install.sh must install the binary Cargo just built, even when the target
-# directory is not tools/cli/mux/target.
+# directory is not cli/mux/target.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/mux-target-dir-test.XXXXXX")"

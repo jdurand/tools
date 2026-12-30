@@ -1,6 +1,6 @@
 ---
 name: semver-release
-description: Classify mux and cli-update changes as minor or patch, apply the matching semver label or Conventional PR title, and leave version bumps and tags to release-please. Use when editing tools/cli/mux or tools/lib/update.
+description: Classify mux and cli-update changes as minor or patch, apply the matching semver label or Conventional PR title, and leave version bumps and tags to release-please. Use when editing cli/mux or lib/update.
 ---
 
 # Semver for mux
@@ -9,7 +9,7 @@ release-please owns the version bump. Agents classify the change, label or title
 
 ## Classify as you work
 
-While editing `tools/cli/mux` or `tools/lib/update` (the shared library mux uses):
+While editing `cli/mux` or `lib/update` (the shared library mux uses):
 
 | Change | Level | Label | Title |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@ Never pick a major bump. Major happens only when Jim sets `release-as` in `relea
 3. Squash-merge to `main` with the default commit message set to the PR title. release-please reads that commit.
 4. Do not bump `Cargo.toml` yourself. After merge, release-please opens or updates one rolling `chore(main): release mux X.Y.Z` PR.
 
-`tools/lib/update` is outside the release-please package path. A PR that only touches that library still needs a Conventional title or semver label, and the squash commit must also change a file under `tools/cli/mux` if release-please should pick it up. A `Release-As:` footer alone does not help: release-please ignores commits that touch no files in the package path. Prefer a mux changelog note when the library change affects mux.
+`lib/update` is outside the release-please package path. A PR that only touches that library still needs a Conventional title or semver label, and the squash commit must also change a file under `cli/mux` if release-please should pick it up. A `Release-As:` footer alone does not help: release-please ignores commits that touch no files in the package path. Prefer a mux changelog note when the library change affects mux.
 
 ## Releases
 
@@ -41,4 +41,4 @@ Never pick a major bump. Major happens only when Jim sets `release-as` in `relea
 
 - Fitting the picker footer chips to the terminal width: patch. Label `semver:patch` or title `fix(mux): fit footer chips`.
 - Adding `mux update` and `mux update --check`: minor. Label `semver:minor` or title `feat(mux): add mux update`.
-- A `tools/lib/update` checksum fix that mux ships: patch, and make sure the squash commit is visible to release-please.
+- A `lib/update` checksum fix that mux ships: patch, and make sure the squash commit is visible to release-please.

@@ -4,7 +4,7 @@
 #   pr-semver.sh check  --title TITLE --labels CSV [--files CSV]
 #   pr-semver.sh rewrite --title TITLE --labels CSV
 # Labels are comma-separated. Files are optional; when given, PRs that touch
-# neither tools/cli/mux nor tools/lib/update are skipped.
+# neither cli/mux nor lib/update are skipped.
 set -euo pipefail
 
 MODE="${1:-}"
@@ -47,7 +47,7 @@ touches_mux() {
   for file in $FILES; do
     file="$(printf '%s' "$file" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     case "$file" in
-      tools/cli/mux|tools/cli/mux/*|tools/lib/update|tools/lib/update/*) return 0 ;;
+      cli/mux|cli/mux/*|lib/update|lib/update/*) return 0 ;;
     esac
   done
   return 1
@@ -87,7 +87,7 @@ fi
 [ -n "$TITLE" ] || die "missing --title"
 
 if ! touches_mux; then
-  echo "skip: PR does not touch tools/cli/mux or tools/lib/update"
+  echo "skip: PR does not touch cli/mux or lib/update"
   exit 0
 fi
 

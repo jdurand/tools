@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 INSTALL_RELEASE_SOURCE_ONLY=1 . "$ROOT/install-release.sh"
 
-require_safe_url "https://github.com/jdurand/dotfiles/releases/download/mux-v0.1.0/SHA256SUMS"
+require_safe_url "https://github.com/jdurand/tools/releases/download/mux-v0.1.0/SHA256SUMS"
 require_safe_url "http://127.0.0.1:9/download"
 require_safe_url "http://localhost/download"
 require_safe_url "http://[::1]/download"

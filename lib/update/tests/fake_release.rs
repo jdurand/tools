@@ -16,7 +16,7 @@ const TOOL: Tool = Tool {
     tag_prefix: "mux-v",
     binary: "mux-session-manager",
     owner: "jdurand",
-    repo: "dotfiles",
+    repo: "tools",
     user_agent: "mux-session-manager/test",
     example_version: "0.1.0",
 };
@@ -105,7 +105,7 @@ fn serve(listener: TcpListener, files: HashMap<String, Vec<u8>>, releases_json: 
                 .next()
                 .and_then(|l| l.split_whitespace().nth(1))
                 .unwrap_or("/");
-            let (status, body, ctype) = if path.starts_with("/repos/jdurand/dotfiles/releases") {
+            let (status, body, ctype) = if path.starts_with("/repos/jdurand/tools/releases") {
                 (200, releases_json.as_bytes().to_vec(), "application/json")
             } else if let Some(bytes) = files.lock().unwrap().get(path).cloned() {
                 (200, bytes, "application/octet-stream")

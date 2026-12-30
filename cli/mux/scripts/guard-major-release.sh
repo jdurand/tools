@@ -3,14 +3,14 @@
 # Compare candidates with the last mux-v* tag, not the release-please manifest:
 # merging the release PR updates that manifest before this workflow runs.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 CONFIG="$ROOT/release-please-config.json"
-CARGO="$ROOT/tools/cli/mux/Cargo.toml"
+CARGO="$ROOT/cli/mux/Cargo.toml"
 TAG_PREFIX="mux-v"
 
 release_as="$(python3 - "$CONFIG" <<'PY'
 import json, sys
-pkg = json.load(open(sys.argv[1]))["packages"]["tools/cli/mux"]
+pkg = json.load(open(sys.argv[1]))["packages"]["cli/mux"]
 print(pkg.get("release-as") or "")
 PY
 )"

@@ -2,7 +2,7 @@
 # Drive guard-major-release.sh against a temp repo. Never talks to GitHub.
 set -euo pipefail
 
-SRC_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+SRC_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/mux-guard-test.XXXXXX")"
 trap 'rm -rf "$WORKDIR"' EXIT
 
@@ -10,8 +10,8 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { printf 'ok: %s\n' "$*"; }
 
 REPO="$WORKDIR/repo"
-mkdir -p "$REPO/tools/cli/mux"
-cp "$SRC_ROOT/tools/cli/mux/scripts/guard-major-release.sh" "$WORKDIR/guard-major-release.sh"
+mkdir -p "$REPO/cli/mux"
+cp "$SRC_ROOT/cli/mux/scripts/guard-major-release.sh" "$WORKDIR/guard-major-release.sh"
 chmod +x "$WORKDIR/guard-major-release.sh"
 
 git -C "$REPO" init -q
@@ -20,27 +20,27 @@ git -C "$REPO" config user.email "mux-guard-test@example.com"
 
 write_tree() {
   local cargo_ver="$1" release_as="$2"
-  printf 'version = "%s"\n' "$cargo_ver" > "$REPO/tools/cli/mux/Cargo.toml"
+  printf 'version = "%s"\n' "$cargo_ver" > "$REPO/cli/mux/Cargo.toml"
   python3 - "$REPO/release-please-config.json" "$release_as" <<'PY'
 import json, pathlib, sys
 path, release_as = pathlib.Path(sys.argv[1]), sys.argv[2]
 pkg = {"release-type": "rust"}
 if release_as:
     pkg["release-as"] = release_as
-path.write_text(json.dumps({"packages": {"tools/cli/mux": pkg}}, indent=2) + "\n")
+path.write_text(json.dumps({"packages": {"cli/mux": pkg}}, indent=2) + "\n")
 PY
 }
 
 # The guard resolves the repo root from its own path, so run a copy placed
-# at tools/cli/mux/scripts inside the temp repo.
+# at cli/mux/scripts inside the temp repo.
 install_guard() {
-  mkdir -p "$REPO/tools/cli/mux/scripts"
-  cp "$SRC_ROOT/tools/cli/mux/scripts/guard-major-release.sh" "$REPO/tools/cli/mux/scripts/guard-major-release.sh"
-  chmod +x "$REPO/tools/cli/mux/scripts/guard-major-release.sh"
+  mkdir -p "$REPO/cli/mux/scripts"
+  cp "$SRC_ROOT/cli/mux/scripts/guard-major-release.sh" "$REPO/cli/mux/scripts/guard-major-release.sh"
+  chmod +x "$REPO/cli/mux/scripts/guard-major-release.sh"
 }
 
 run_guard() {
-  (cd "$REPO" && RELEASE_PR_TITLE="${RELEASE_PR_TITLE-}" RELEASE_TAG="${RELEASE_TAG-}" ./tools/cli/mux/scripts/guard-major-release.sh)
+  (cd "$REPO" && RELEASE_PR_TITLE="${RELEASE_PR_TITLE-}" RELEASE_TAG="${RELEASE_TAG-}" ./cli/mux/scripts/guard-major-release.sh)
 }
 
 install_guard

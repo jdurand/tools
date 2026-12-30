@@ -24,8 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
-      release_created: ${{ steps.release.outputs['tools/cli/mux--release_created'] }}
-      tag_name: ${{ steps.release.outputs['tools/cli/mux--tag_name'] }}
+      release_created: ${{ steps.release.outputs['cli/mux--release_created'] }}
+      tag_name: ${{ steps.release.outputs['cli/mux--tag_name'] }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,7 +33,7 @@ jobs:
       - name: Refuse an automatic major bump before tagging
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: tools/cli/mux/scripts/guard-major-release.sh
+        run: cli/mux/scripts/guard-major-release.sh
       - uses: googleapis/release-please-action@v4
         id: release
         with:
@@ -44,8 +44,8 @@ jobs:
       - name: Refuse a tagged or newly opened major bump
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.release.outputs['tools/cli/mux--tag_name'] }}
-        run: tools/cli/mux/scripts/guard-major-release.sh
+          RELEASE_TAG: ${{ steps.release.outputs['cli/mux--tag_name'] }}
+        run: cli/mux/scripts/guard-major-release.sh
 
   build:
     name: Build and attach mux binaries

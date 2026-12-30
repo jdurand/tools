@@ -44,14 +44,14 @@ jobs:
           FILES: ${{ steps.files.outputs.files }}
         run: |
           set -euo pipefail
-          if ! printf '%s\n' "$FILES" | grep -Eq '(^|,)(tools/cli/mux(/|$)|tools/lib/update(/|$))'; then
-            echo "skip: PR does not touch tools/cli/mux or tools/lib/update"
+          if ! printf '%s\n' "$FILES" | grep -Eq '(^|,)(cli/mux(/|$)|lib/update(/|$))'; then
+            echo "skip: PR does not touch cli/mux or lib/update"
             exit 0
           fi
-          rewritten="$(tools/cli/mux/scripts/pr-semver.sh rewrite --title "$TITLE" --labels "$LABELS" --files "$FILES")"
+          rewritten="$(cli/mux/scripts/pr-semver.sh rewrite --title "$TITLE" --labels "$LABELS" --files "$FILES")"
           case ",$LABELS," in
             *,semver:minor,*|*,semver:patch,*)
-              if printf '%s\n' "$FILES" | grep -Eq '(^|,)(tools/cli/mux(/|$)|tools/lib/update(/|$))'; then
+              if printf '%s\n' "$FILES" | grep -Eq '(^|,)(cli/mux(/|$)|lib/update(/|$))'; then
                 if [ "$rewritten" != "$TITLE" ]; then
                   gh pr edit "$PR" --title "$rewritten"
                   TITLE="$rewritten"
@@ -59,4 +59,4 @@ jobs:
               fi
               ;;
           esac
-          tools/cli/mux/scripts/pr-semver.sh check --title "$TITLE" --labels "$LABELS" --files "$FILES"
+          cli/mux/scripts/pr-semver.sh check --title "$TITLE" --labels "$LABELS" --files "$FILES"

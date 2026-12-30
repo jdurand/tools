@@ -7,7 +7,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / ".github" / "scripts" / "retry_release_builds.py"
 
 spec = importlib.util.spec_from_file_location("retry_release_builds", SCRIPT)

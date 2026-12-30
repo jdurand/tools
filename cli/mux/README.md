@@ -2,7 +2,7 @@
 
 High-performance tmux and Rex session manager with a hybrid plugin system combining built-in plugins (for speed) with dynamic plugin loading (for extensibility).
 
-The project lives at `tools/cli/mux`. `mux-session-manager` is the current command. `mux` is the short name, and `tmux-session-manager` remains a compatibility command for existing tmux bindings. Release install and self-update use the shared `cli-update` library at `tools/lib/update`.
+The project lives at `cli/mux`. `mux-session-manager` is the current command. `mux` is the short name, and `tmux-session-manager` remains a compatibility command for existing tmux bindings. Release install and self-update use the shared `cli-update` library at `lib/update`.
 
 ## Picker
 
@@ -73,9 +73,9 @@ host; if no app is connected there, the picker reports that explicitly.
 Pre-built binaries are published for macOS arm64, macOS x86_64, Linux x86_64, and Linux arm64. The public repo needs no GitHub token.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jdurand/dotfiles/main/tools/cli/mux/install-release.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jdurand/tools/main/cli/mux/install-release.sh | sh
 # pin a version
-curl -fsSL https://raw.githubusercontent.com/jdurand/dotfiles/main/tools/cli/mux/install-release.sh | sh -s -- --version 0.1.0
+curl -fsSL https://raw.githubusercontent.com/jdurand/tools/main/cli/mux/install-release.sh | sh -s -- --version 0.1.0
 ```
 
 The installer writes `mux-session-manager` to `~/.local/bin` (`PREFIX` overrides that directory), checks `SHA256SUMS` before unpacking, keeps the previous binary as `mux-session-manager.prev`, and replaces the file with a temp copy plus `mv`. It also links `mux` and `tmux-session-manager` to that binary.
@@ -163,11 +163,11 @@ make watch          # Watch for changes and rebuild
 
 ## Cutting a release
 
-release-please is the normal path. After a squash merge to `main`, it opens or updates one rolling PR titled `chore(main): release mux X.Y.Z`. That PR bumps `tools/cli/mux/Cargo.toml`, refreshes `Cargo.lock`, and writes `CHANGELOG.md`. Merging it makes release-please create the `mux-vX.Y.Z` tag and a draft GitHub Release. `.github/workflows/release-please.yml` then calls the reusable `Release CLI tools` workflow, which builds the four archives, uploads them plus `SHA256SUMS`, and publishes the draft. Install and `mux update` ignore drafts, so they never see a release before the assets exist.
+release-please is the normal path. After a squash merge to `main`, it opens or updates one rolling PR titled `chore(main): release mux X.Y.Z`. That PR bumps `cli/mux/Cargo.toml`, refreshes `Cargo.lock`, and writes `CHANGELOG.md`. Merging it makes release-please create the `mux-vX.Y.Z` tag and a draft GitHub Release. `.github/workflows/release-please.yml` then calls the reusable `Release CLI tools` workflow, which builds the four archives, uploads them plus `SHA256SUMS`, and publishes the draft. Install and `mux update` ignore drafts, so they never see a release before the assets exist.
 
-PRs that touch `tools/cli/mux` or `tools/lib/update` need a `semver:minor` or `semver:patch` label, or a Conventional title (`feat(mux): …`, `fix(mux): …`). The `PR semver` workflow rewrites the title from the label. `semver:major` is rejected. Squash-merge with the default commit message set to the PR title, because release-please reads commits on `main`.
+PRs that touch `cli/mux` or `lib/update` need a `semver:minor` or `semver:patch` label, or a Conventional title (`feat(mux): …`, `fix(mux): …`). The `PR semver` workflow rewrites the title from the label. `semver:major` is rejected. Squash-merge with the default commit message set to the PR title, because release-please reads commits on `main`.
 
-release-please has no extra-paths option. The package path is `tools/cli/mux`, so a commit that only touches `tools/lib/update` does not open a release PR. The squash commit must also change a file under `tools/cli/mux`. A `Release-As:` footer alone is not enough, because release-please drops commits that touch no files in the package path before it reads footers.
+release-please has no extra-paths option. The package path is `cli/mux`, so a commit that only touches `lib/update` does not open a release PR. The squash commit must also change a file under `cli/mux`. A `Release-As:` footer alone is not enough, because release-please drops commits that touch no files in the package path before it reads footers.
 
 ### Manual fallback: `make release`
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "packages": {
-    "tools/cli/mux": {
+    "cli/mux": {
       "release-type": "rust",
       "component": "mux",
       "package-name": "mux-session-manager",

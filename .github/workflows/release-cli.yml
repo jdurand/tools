@@ -1,5 +1,5 @@
-# Per-tool GitHub Releases for crates under tools/cli.
-# Shared libraries such as cli-update live under tools/lib, not tools/cli.
+# Per-tool GitHub Releases for crates under cli/.
+# Shared libraries such as cli-update live under lib/, not cli/.
 # Manual path: push a mux-v* tag (Jim's credentials) or workflow_dispatch.
 # Automated path: release-please.yml calls this workflow with the tag,
 # because a GITHUB_TOKEN tag push does not start another workflow.
@@ -30,8 +30,8 @@ permissions:
 env:
   TOOL: mux
   TAG_PREFIX: mux-v
-  MANIFEST: tools/cli/mux/Cargo.toml
-  CHANGELOG: tools/cli/mux/CHANGELOG.md
+  MANIFEST: cli/mux/Cargo.toml
+  CHANGELOG: cli/mux/CHANGELOG.md
   BINARY: mux-session-manager
   RELEASE_TAG_PATTERN: '^mux-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 
@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path "$MANIFEST" --bins --target "${{ matrix.target }}"
-          bin="tools/cli/mux/target/${{ matrix.target }}/release/${BINARY}"
+          bin="cli/mux/target/${{ matrix.target }}/release/${BINARY}"
           test -f "$bin"
           ver="${{ needs.verify.outputs.version }}"
           name="${TAG_PREFIX}${ver}-${{ matrix.triple }}.tar.gz"
@@ -153,7 +153,7 @@ jobs:
           ver="${{ needs.verify.outputs.version }}"
           for triple in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --manifest-path "$MANIFEST" --bins --target "$triple"
-            bin="tools/cli/mux/target/${triple}/release/${BINARY}"
+            bin="cli/mux/target/${triple}/release/${BINARY}"
             test -f "$bin"
             name="${TAG_PREFIX}${ver}-${triple}.tar.gz"
             stage="$(mktemp -d)"
