@@ -10,6 +10,10 @@ pub struct Config {
     pub default_backend: Option<String>,
     #[serde(default)]
     pub rex_remotes: Vec<RexRemote>,
+    /// Rex server that owns the user's local sessions. Used when the picker
+    /// opens from a remote session and `REX_SERVER` points at that remote.
+    #[serde(default)]
+    pub rex_origin_server: Option<String>,
     pub ui_settings: UiSettings,
 }
 
@@ -49,6 +53,7 @@ impl Default for Config {
             tmux_socket: None,
             default_backend: None,
             rex_remotes: Vec::new(),
+            rex_origin_server: None,
             ui_settings: UiSettings::default(),
         }
     }
@@ -97,6 +102,8 @@ impl Config {
     }
 
     pub fn get_config_path() -> Result<PathBuf> {
+        // `$XDG_CONFIG_HOME` wins, then `~/.config`. The platform config
+        // directory is only a legacy fallback when that file is absent.
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
@@ -121,5 +128,125 @@ impl Config {
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
                 .join("plugins")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvRestore {
+        home: Option<String>,
+        xdg: Option<String>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.xdg {
+                Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    fn config_json(remote: &str) -> String {
+        format!(
+            r#"{{
+              "preview_enabled": true,
+              "plugin_dir": null,
+              "tmux_socket": null,
+              "rex_remotes": [{{"name": "{remote}", "server": "{remote}"}}],
+              "ui_settings": {{
+                "popup_width": "60%",
+                "popup_height": "40%",
+                "preview_position": "right:50%:wrap",
+                "show_plugin_names": false
+              }}
+            }}"#
+        )
+    }
+
+    fn write_config(path: &std::path::Path, remote: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, config_json(remote)).unwrap();
+    }
+
+    fn load_remote_name() -> String {
+        let config = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Config::load())
+            .unwrap();
+        config.rex_remotes[0].name.clone()
+    }
+
+    #[test]
+    fn dot_config_wins_when_both_config_files_exist() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _restore = EnvRestore {
+            home: std::env::var("HOME").ok(),
+            xdg: std::env::var("XDG_CONFIG_HOME").ok(),
+        };
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::remove_var("XDG_CONFIG_HOME");
+
+        let primary = home.path().join(".config/tmux-session-manager/config.json");
+        write_config(&primary, "dot-config");
+
+        let platform = dirs::config_dir()
+            .unwrap()
+            .join("tmux-session-manager/config.json");
+        if platform != primary {
+            write_config(&platform, "platform");
+        } else {
+            // Linux uses the same directory for both lookups. Still write the
+            // macOS fallback location so a mistaken preference for it is visible
+            // only when the platform directory differs.
+            write_config(
+                &home
+                    .path()
+                    .join("Library/Application Support/tmux-session-manager/config.json"),
+                "platform",
+            );
+        }
+
+        assert_eq!(Config::get_config_path().unwrap(), primary);
+        assert_eq!(load_remote_name(), "dot-config");
+    }
+
+    #[test]
+    fn platform_config_is_used_when_dot_config_is_absent() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _restore = EnvRestore {
+            home: std::env::var("HOME").ok(),
+            xdg: std::env::var("XDG_CONFIG_HOME").ok(),
+        };
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::remove_var("XDG_CONFIG_HOME");
+
+        let primary = home.path().join(".config/tmux-session-manager/config.json");
+        let platform = dirs::config_dir()
+            .unwrap()
+            .join("tmux-session-manager/config.json");
+        if platform == primary {
+            // On Linux the platform directory is ~/.config, so the fallback
+            // path is the same file. Loading it still has to succeed.
+            write_config(&primary, "platform");
+        } else {
+            write_config(&platform, "platform");
+        }
+
+        assert_eq!(load_remote_name(), "platform");
     }
 }
