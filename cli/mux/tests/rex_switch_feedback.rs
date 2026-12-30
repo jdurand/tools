@@ -32,8 +32,8 @@ def dump(obj):
 
 if cleaned[:1] == ["whoami"]:
     dump({
-        "session_id": "session:local",
-        "host_id": "mac",
+        "session_id": os.environ.get("FAKE_REX_SESSION_ID", "session:local"),
+        "host_id": os.environ.get("FAKE_REX_HOST_ID", "mac"),
         "endpoint": "unix:///tmp/rex.sock",
     })
 elif cleaned[:1] == ["ls"]:
@@ -88,14 +88,15 @@ def plain():
     import re
     return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", buf.decode("utf-8", "replace"))
 
+target = os.environ.get("DRIVER_TARGET", "api")
 deadline = time.time() + 6
-while time.time() < deadline and "api" not in plain():
+while time.time() < deadline and target not in plain():
     read_for(0.1)
-if "api" not in plain():
-    sys.stderr.write("remote row missing\n")
+if target not in plain():
+    sys.stderr.write(f"target row '{target}' missing\n")
     sys.exit(1)
 
-os.write(fd, b"api")
+os.write(fd, target.encode("utf-8"))
 read_for(0.3)
 os.write(fd, b"\r")
 read_for(0.6)
@@ -104,6 +105,23 @@ if "Switching to" not in screen:
     sys.stderr.write("switching state missing\n")
     sys.stdout.write(screen)
     sys.exit(1)
+
+if mode == "osc":
+    expected = b"\x1b]2;mux-rex-select:session:local-a\x07"
+    if expected not in buf:
+        sys.stderr.write("osc title handoff missing from pty output\n")
+        sys.stdout.write(repr(buf))
+        sys.exit(1)
+    # Picker stays open waiting for the Mac watcher; Escape cancels cleanly.
+    os.write(fd, b"\x1b")
+    read_for(0.4)
+    os.write(fd, b"\x15zz")
+    read_for(0.4)
+    after = plain()
+    os.write(fd, b"\x1b")
+    read_for(0.3)
+    sys.stdout.write(after)
+    sys.exit(0 if "zz" in after or "no matches" in after else 1)
 
 if mode == "cancel":
     os.write(fd, b"\x1b")
@@ -215,4 +233,22 @@ fn failed_remote_switch_shows_the_error_and_keeps_the_picker_open() {
         screen.contains("switch failed"),
         "expected the error state:\n{screen}"
     );
+}
+
+#[test]
+fn osc_title_handoff_emits_sequence_and_holds_spinner_until_cancelled() {
+    let harness = harness();
+    let snapshot = r#"{"host_id":"mac-host","previous_session":"dotfiles","remote_host":"studio","sessions":[{"session_id":"session:local-a","label":"dotfiles"}]}"#;
+    let (ok, screen) = run_picker(
+        &harness,
+        "osc",
+        &[
+            ("FAKE_REX_HOST_ID", "remote-host"),
+            ("FAKE_REX_SESSION_ID", "session:remote-current"),
+            ("MUX_REX_SNAPSHOT", snapshot),
+            ("MUX_REX_HANDOFF", "osc-title"),
+            ("DRIVER_TARGET", "dotfiles"),
+        ],
+    );
+    assert!(ok, "osc handoff path failed:\n{screen}");
 }

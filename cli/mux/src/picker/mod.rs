@@ -200,8 +200,8 @@ pub async fn run(
     let mut dirty = true;
     let mut switch_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut switch_generation = 0u64;
-    let mut switch_started: Option<Instant> = None;
-    let mut switch_hold_until: Option<Instant> = None;
+    let mut switch_wait_timeout: Option<Instant> = None;
+    let mut switch_waits_for_close = false;
 
     loop {
         if dirty {
@@ -246,16 +246,20 @@ pub async fn run(
                                     task.abort();
                                 }
                                 switch_generation = switch_generation.wrapping_add(1);
-                                switch_started = None;
-                                switch_hold_until = None;
+                                switch_wait_timeout = None;
+                                switch_waits_for_close = false;
                                 state.switching = None;
                                 state.status = None;
                             }
-                            KeyOutcome::StartSwitch { name, host, handoff } => {
+                            KeyOutcome::StartSwitch {
+                                name,
+                                host,
+                                waits_for_close,
+                            } => {
                                 switch_generation = switch_generation.wrapping_add(1);
                                 let generation = switch_generation;
-                                switch_started = Some(Instant::now());
-                                switch_hold_until = None;
+                                switch_wait_timeout = None;
+                                switch_waits_for_close = waits_for_close;
                                 state.status = None;
                                 state.switching = Some(crate::picker::state::Switching {
                                     name: name.clone(),
@@ -269,7 +273,6 @@ pub async fn run(
                                         .switch_to_session(&name, &context)
                                         .await
                                         .map_err(|error| error.to_string());
-                                    let _ = handoff;
                                     let _ = tx.send(PickerEvent::SwitchFinished { generation, result });
                                 }));
                             }
@@ -416,25 +419,17 @@ pub async fn run(
                         switch_task = None;
                         match result {
                             Ok(()) => {
-                                let handoff = state
-                                    .switching
-                                    .as_ref()
-                                    .is_some_and(|switching| switching.host.as_deref() == Some("Mac"));
-                                let elapsed = switch_started
-                                    .map(|started| started.elapsed())
-                                    .unwrap_or_default();
-                                if handoff && elapsed < Duration::from_millis(180) {
-                                    switch_hold_until = Some(
-                                        Instant::now()
-                                            + Duration::from_millis(180).saturating_sub(elapsed),
-                                    );
+                                if switch_waits_for_close {
+                                    switch_wait_timeout =
+                                        Some(Instant::now() + Duration::from_secs(4));
                                 } else {
                                     break;
                                 }
                             }
                             Err(error) => {
                                 state.switching = None;
-                                switch_started = None;
+                                switch_wait_timeout = None;
+                                switch_waits_for_close = false;
                                 state.status = Some(format!("switch failed: {error}"));
                             }
                         }
@@ -471,8 +466,12 @@ pub async fn run(
                     state.tick_spinner();
                     dirty = true;
                 }
-                if switch_hold_until.is_some_and(|deadline| Instant::now() >= deadline) {
-                    break;
+                if switch_wait_timeout.is_some_and(|deadline| Instant::now() >= deadline) {
+                    switch_wait_timeout = None;
+                    switch_waits_for_close = false;
+                    state.switching = None;
+                    state.status = Some("switch failed: Mac client did not respond".into());
+                    dirty = true;
                 }
                 let before = state.update.transient.clone();
                 state.update.tick();
@@ -864,7 +863,7 @@ enum KeyOutcome {
     StartSwitch {
         name: String,
         host: Option<String>,
-        handoff: bool,
+        waits_for_close: bool,
     },
 }
 
@@ -961,11 +960,10 @@ async fn handle_key(
             if let Some(item) = state.selected_item().cloned() {
                 if backend.switch_needs_feedback(&item.name) {
                     let host = switch_host(&item.name).or_else(|| Some("Mac".into()));
-                    let handoff = !item.name.contains(" (remote:");
                     return Ok(KeyOutcome::StartSwitch {
+                        waits_for_close: backend.switch_waits_for_close(&item.name),
                         name: item.name,
                         host,
-                        handoff,
                     });
                 }
                 plugin_manager

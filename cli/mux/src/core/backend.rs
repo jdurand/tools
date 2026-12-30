@@ -42,6 +42,12 @@ pub trait SessionBackend: Send + Sync {
     fn switch_needs_feedback(&self, _session: &str) -> bool {
         false
     }
+    /// True when the switch hands control to an external watcher (such as Rex's
+    /// Mac-side OSC-title watcher) that will close the picker layer once the
+    /// client has switched.
+    fn switch_waits_for_close(&self, _session: &str) -> bool {
+        false
+    }
     async fn new_session(&self, label: &str, path: Option<&str>) -> Result<()>;
     async fn kill_session(&self, session: &str) -> Result<()>;
     async fn rename_session(&self, session: &str, label: &str) -> Result<()>;

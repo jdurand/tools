@@ -58,22 +58,23 @@ The last successful remote listing is cached under the Mux cache directory:
 If the picker opens from a remote Rex session, it runs on that remote host.
 On a real Linux remote, `REX_SERVER` and `REX_CLIENT` are unset, `rex whoami`
 reports that host's own Unix socket with `principal.transport` of `unix`, and
-`rex home` says `this_machine: true`. That Unix socket looks local, and the
-Mac server is not reachable from the remote. Rex for Mac runs `init.lua`
-actions on the Mac, so the session-manager action snapshots the Mac's
-`rex whoami` and `rex ls` and passes that snapshot to the picker. Mux merges
-those local rows with the remote `rex ls` and preselects the previous local
-session. A snapshot whose `host_id` differs from the live `whoami` host id is
-remote context. Unix socket URLs are compared after decoding `%20`. Without a
-snapshot, Mux falls back to the older origin lookup, which cannot see the Mac
-from the remote. `mux-session-manager --info --backend rex` prints the
+the Mac server is not reachable from the remote. Rex for Mac runs `init.lua`
+actions on the Mac, so the session-manager action calls
+`mux-session-manager rex-handoff snapshot` to capture the Mac's `rex whoami`
+and `rex ls`, passes it via `MUX_REX_SNAPSHOT` and `MUX_REX_HANDOFF=osc-title`,
+and starts a detached `mux-session-manager rex-handoff watch` process. Mux
+merges those local rows with the remote `rex ls` and preselects the previous
+local session. A snapshot whose `host_id` differs from the live `whoami` host
+id is remote context. `mux-session-manager --info --backend rex` prints the
 detected context, snapshot host, and whether each row came from the snapshot
 or the live server.
 
-Selecting a local session from the remote picker writes `MUX_REX_PICK_RESULT`
-on the remote host. The Mac action reads that file with `rex.exec.session`
-and selects the local session with a Mac-side `rex` command. Remote-to-remote
-selection still happens in the picker. A reverse forward or a same-account
+Selecting a local session from the remote picker emits an OSC 2 title sequence
+(`mux-rex-select:<session_id>`) and keeps the switching spinner open until the
+detached Mac watcher receives the `terminal.title_changed` event over Rex's
+existing connection, closes the remote floating layer, and runs
+`rex -C <client_id> do session.select` on the Mac. Remote-to-remote selection
+still happens directly in the picker. A reverse forward or a same-account
 tailnet URL is not required for that switch.
 
 ```json

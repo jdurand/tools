@@ -6,7 +6,6 @@ use tmux_session_manager::core::backend::SessionBackend;
 use tmux_session_manager::core::rex::RexClient;
 use tmux_session_manager::plugins::recent::RecentPlugin;
 use tmux_session_manager::plugins::SessionPlugin;
-use tmux_session_manager::Config;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -251,8 +250,7 @@ fn enter_mac(fake: &FakeRex) {
     std::env::set_var("HOME", fake.dir.path().join("mac-home"));
     std::env::set_var("XDG_CACHE_HOME", fake.dir.path().join("mac-cache"));
     std::env::remove_var("MUX_REX_SNAPSHOT");
-    std::env::remove_var("MUX_REX_ORIGIN_SERVER");
-    std::env::remove_var("MUX_REX_PICK_RESULT");
+    std::env::remove_var("MUX_REX_HANDOFF");
 }
 
 fn enter_remote(fake: &FakeRex) {
@@ -262,7 +260,7 @@ fn enter_remote(fake: &FakeRex) {
     std::env::set_var("REX_BLOCK", "block:remote");
     std::env::set_var("HOME", fake.dir.path().join("remote-home"));
     std::env::set_var("XDG_CACHE_HOME", fake.dir.path().join("remote-cache"));
-    std::env::remove_var("MUX_REX_ORIGIN_SERVER");
+    std::env::remove_var("MUX_REX_HANDOFF");
 }
 
 #[tokio::test]
@@ -357,19 +355,15 @@ async fn remote_reopen_lists_local_sessions_and_preselects_the_previous_one() {
     assert_eq!(rows[0].name, "dotfiles");
     assert_eq!(rows[0].priority, 0);
 
-    let pick = fake.dir.path().join("pick.json");
-    std::env::set_var("MUX_REX_PICK_RESULT", pick.display().to_string());
+    std::env::set_var("MUX_REX_HANDOFF", "osc-title");
     fs::write(fake.log_path(), "").unwrap();
     remote.switch_session("dotfiles").await.unwrap();
-    let result: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&pick).unwrap()).unwrap();
-    assert_eq!(result["action"], "local");
-    assert_eq!(result["session_id"], "session:local-a");
     let log = fs::read_to_string(fake.log_path()).unwrap();
     assert!(
         !log.contains("session.select"),
         "a local choice from the remote picker must be handed back to the Mac client: {log}"
     );
+    std::env::remove_var("MUX_REX_HANDOFF");
 
     remote
         .switch_session(
@@ -503,12 +497,12 @@ async fn remote_to_local_reopen_preselects_the_previous_remote_session() {
 
     enter_remote(&fake);
     std::env::set_var("MUX_REX_SNAPSHOT", SNAPSHOT);
-    let pick = fake.dir.path().join("pick.json");
-    std::env::set_var("MUX_REX_PICK_RESULT", pick.display().to_string());
+    std::env::set_var("MUX_REX_HANDOFF", "osc-title");
     let remote = remote_client(&fake);
     remote.switch_session("dotfiles").await.unwrap();
+    std::env::remove_var("MUX_REX_HANDOFF");
 
-    // The Mac action performs the local select after reading the pick result.
+    // The Mac watcher performs the local select after reading the OSC title event.
     let mut state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(fake.state_path()).unwrap()).unwrap();
     state["local"]["session_id"] = serde_json::json!("session:local-a");
@@ -521,23 +515,138 @@ async fn remote_to_local_reopen_preselects_the_previous_remote_session() {
     assert!(names(&context.all_tmux_sessions).contains(&"notes".into()));
 }
 
-#[test]
-fn config_accepts_an_optional_origin_server() {
-    let config: Config = serde_json::from_str(
-        r#"{
-          "preview_enabled": true,
-          "plugin_dir": null,
-          "tmux_socket": null,
-          "default_backend": "rex",
-          "rex_origin_server": "local",
-          "ui_settings": {
-            "popup_width": "60%",
-            "popup_height": "40%",
-            "preview_position": "right:50%:wrap",
-            "show_plugin_names": false
-          }
-        }"#,
-    )
-    .unwrap();
-    assert_eq!(config.rex_origin_server.as_deref(), Some("local"));
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn rex_handoff_snapshot_subcommand_captures_local_sessions() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let fake = FakeRex::new();
+    let _env = EnvGuard::set(&[
+        ("FAKE_REX_STATE", fake.state_path().display().to_string()),
+        ("FAKE_REX_MACHINE", "local".to_string()),
+    ]);
+    let mux = PathBuf::from(env!("CARGO_BIN_EXE_mux-session-manager"));
+    let output = std::process::Command::new(&mux)
+        .args([
+            "rex-handoff",
+            "snapshot",
+            "--remote-host",
+            "waffle-house",
+            "--previous-session",
+            "dotfiles",
+            "--rex-bin",
+            &fake.binary.display().to_string(),
+        ])
+        .env("REX_SERVER", "ssh://should-be-cleared")
+        .output()
+        .expect("run rex-handoff snapshot");
+    assert!(
+        output.status.success(),
+        "snapshot command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(snapshot["host_id"], "mac-host");
+    assert_eq!(snapshot["previous_session"], "dotfiles");
+    assert_eq!(snapshot["remote_host"], "waffle-house");
+    assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn rex_handoff_watch_subcommand_invokes_rex_do_with_embedded_lua() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let fake = FakeRex::new();
+    let _env = EnvGuard::set(&[
+        ("FAKE_REX_STATE", fake.state_path().display().to_string()),
+        ("FAKE_REX_LOG", fake.log_path().display().to_string()),
+    ]);
+    let mux = PathBuf::from(env!("CARGO_BIN_EXE_mux-session-manager"));
+    let output = std::process::Command::new(&mux)
+        .args([
+            "rex-handoff",
+            "watch",
+            "--server",
+            "ssh://user@192.0.2.10",
+            "--session",
+            "session:remote-a",
+            "--block",
+            "block:picker-1",
+            "--layer",
+            "layer:picker-1",
+            "--client",
+            "client:mac-app",
+            "--for",
+            "30s",
+            "--rex-bin",
+            &fake.binary.display().to_string(),
+        ])
+        .env("REX_SERVER", "ssh://should-be-cleared")
+        .output()
+        .expect("run rex-handoff watch");
+    assert!(
+        output.status.success(),
+        "watch command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = fs::read_to_string(fake.log_path()).unwrap();
+    let entry: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["server_flag"], "ssh://user@192.0.2.10");
+    assert!(entry["env"].is_null(), "REX_SERVER must be cleared: {entry}");
+    let args: Vec<&str> = entry["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(args.contains(&"do"), "{args:?}");
+    assert!(args.contains(&"session:remote-a"), "{args:?}");
+    assert!(args.contains(&"30s"), "{args:?}");
+    assert!(args.contains(&"-e"), "{args:?}");
+    let args_idx = args.iter().position(|arg| *arg == "--args").unwrap();
+    let parsed_args: serde_json::Value = serde_json::from_str(args[args_idx + 1]).unwrap();
+    assert_eq!(parsed_args["block_id"], "block:picker-1");
+    assert_eq!(parsed_args["layer_id"], "layer:picker-1");
+    assert_eq!(parsed_args["client_id"], "client:mac-app");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn snapshot_remote_host_avoids_raw_unix_socket_label_and_caches_whoami() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let fake = FakeRex::new();
+    let _env = EnvGuard::set(&[
+        ("FAKE_REX_STATE", fake.state_path().display().to_string()),
+        ("FAKE_REX_LOG", fake.log_path().display().to_string()),
+    ]);
+    let mut state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fake.state_path()).unwrap()).unwrap();
+    state["remote"]["dns_name"] = serde_json::json!("");
+    fs::write(fake.state_path(), serde_json::to_string(&state).unwrap()).unwrap();
+
+    enter_remote(&fake);
+    std::env::set_var(
+        "MUX_REX_SNAPSHOT",
+        r#"{"host_id":"mac-host","previous_session":"dotfiles","remote_host":"waffle-house","sessions":[{"session_id":"session:local-a","label":"dotfiles"},{"session_id":"session:local-c","label":"notes"}]}"#,
+    );
+    std::env::set_var("MUX_REX_HANDOFF", "osc-title");
+
+    let remote = remote_client(&fake);
+    let context = remote.get_session_context().await.unwrap();
+    let listed = names(&context.all_tmux_sessions);
+    assert!(
+        listed.contains(&"remote-console (remote:waffle-house)".to_string()),
+        "expected snapshot remote_host fallback instead of unix socket: {listed:?}"
+    );
+    assert!(remote.switch_needs_feedback("dotfiles"));
+    assert!(remote.switch_waits_for_close("dotfiles"));
+
+    fs::write(fake.log_path(), "").unwrap();
+    assert_eq!(remote.get_session_path("dotfiles").await.unwrap(), None);
+    assert_eq!(remote.get_session_path("notes").await.unwrap(), None);
+    let log = fs::read_to_string(fake.log_path()).unwrap();
+    assert!(
+        !log.contains("\"whoami\""),
+        "cached whoami should prevent repeated rex whoami spawns: {log}"
+    );
+    std::env::remove_var("MUX_REX_HANDOFF");
 }

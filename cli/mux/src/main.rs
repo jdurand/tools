@@ -32,6 +32,16 @@ async fn main() -> Result<()> {
         }
     }
 
+    if let Some(parsed) = core::rex_handoff::parse_command(&argv) {
+        match parsed {
+            Ok(command) => return core::rex_handoff::run_command(command).await,
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        }
+    }
+
     let matches = Command::new(update::invoked_name())
         .version(env!("CARGO_PKG_VERSION"))
         .author("Jim Durand <hello@jdurand.com>")
@@ -90,7 +100,6 @@ async fn main() -> Result<()> {
         "rex" => Arc::new(
             RexClient::new()
                 .with_remotes(config.rex_remotes.clone())
-                .with_origin_server(config.rex_origin_server.clone())
                 .with_snapshot(
                     matches
                         .get_one::<String>("rex-snapshot")
@@ -101,7 +110,6 @@ async fn main() -> Result<()> {
         _ if RexClient::new().is_inside() => Arc::new(
             RexClient::new()
                 .with_remotes(config.rex_remotes.clone())
-                .with_origin_server(config.rex_origin_server.clone())
                 .with_snapshot(
                     matches
                         .get_one::<String>("rex-snapshot")
@@ -278,8 +286,9 @@ async fn info_command(
     println!();
 
     if backend.kind() == core::backend::BackendKind::Rex {
+        let config = Config::load().await?;
         let client = RexClient::new()
-            .with_remotes(Config::load().await?.rex_remotes)
+            .with_remotes(config.rex_remotes)
             .with_snapshot(rex_snapshot);
         println!("{}", client.context_diagnostics().await);
         println!();
