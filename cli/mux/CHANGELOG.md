@@ -5,6 +5,13 @@ released version from Conventional Commits on `main`. Headings look like
 `## [0.1.0](compare-url) (YYYY-MM-DD)` or `## 0.1.0 (YYYY-MM-DD)` for the
 first release.
 
+## [0.3.1](https://github.com/jdurand/tools/compare/mux-v0.3.0...mux-v0.3.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **mux:** harden setup, toggle, and doctor edge cases ([#10](https://github.com/jdurand/tools/issues/10)) ([df2ae9f](https://github.com/jdurand/tools/commit/df2ae9f4c1d8d04bf208894dc4b37d71632c2eb1))
+
 ## [0.3.0](https://github.com/jdurand/tools/compare/mux-v0.2.2...mux-v0.3.0) (2026-12-31)
 
 
