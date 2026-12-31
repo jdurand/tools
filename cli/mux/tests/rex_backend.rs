@@ -600,3 +600,39 @@ async fn snapshot_remote_host_avoids_raw_unix_socket_label_and_caches_whoami() {
     );
     std::env::remove_var("MUX_REX_HANDOFF");
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn snapshot_rows_report_ownership_existence_preview_and_duplicate_feedback() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let fake = FakeRex::new();
+    let _env = EnvGuard::set(&[("FAKE_REX_STATE", fake.state_path().display().to_string())]);
+    enter_remote(&fake);
+    std::env::set_var(
+        "MUX_REX_SNAPSHOT",
+        r#"{"host_id":"mac-host","previous_session":"dotfiles","remote_host":"studio","sessions":[{"session_id":"session:local-a","label":"dotfiles"},{"session_id":"session:dup-1","label":"dup"},{"session_id":"session:dup-2","label":"dup"}]}"#,
+    );
+    std::env::set_var("MUX_REX_HANDOFF", "osc-title");
+
+    let remote = remote_client(&fake);
+    let _ = remote.get_session_context().await.unwrap();
+
+    // Non-previous and previous snapshot rows are owned & exist, and preview cleanly.
+    assert!(remote.owns_session("dotfiles"));
+    assert!(remote.has_session("dotfiles").await);
+    assert_eq!(remote.get_session_info("dotfiles").await.unwrap(), (0, false));
+    assert!(remote
+        .capture_session("dotfiles")
+        .await
+        .unwrap()
+        .contains("Mac session"));
+
+    // Duplicate snapshot labels still route through the async feedback path so
+    // ambiguity errors show inside the picker instead of exiting it.
+    assert!(remote.owns_session("dup"));
+    assert!(remote.switch_needs_feedback("dup"));
+    assert!(remote.switch_waits_for_close("dup"));
+    assert!(remote.switch_session("dup").await.is_err());
+
+    std::env::remove_var("MUX_REX_HANDOFF");
+}

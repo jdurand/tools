@@ -245,6 +245,9 @@ pub async fn run(
                                 if let Some(task) = switch_task.take() {
                                     task.abort();
                                 }
+                                if switch_waits_for_close {
+                                    backend.cancel_switch();
+                                }
                                 switch_generation = switch_generation.wrapping_add(1);
                                 switch_wait_timeout = None;
                                 switch_waits_for_close = false;
@@ -467,6 +470,7 @@ pub async fn run(
                     dirty = true;
                 }
                 if switch_wait_timeout.is_some_and(|deadline| Instant::now() >= deadline) {
+                    backend.cancel_switch();
                     switch_wait_timeout = None;
                     switch_waits_for_close = false;
                     state.switching = None;
@@ -599,7 +603,7 @@ fn spawn_discovery(
                 generation,
                 PickerEvent::Remotes {
                     generation,
-                    sessions: remote_items(cached_remotes),
+                    sessions: remote_items(cached_remotes, context.current_session.as_deref()),
                 },
             );
         }
@@ -629,7 +633,7 @@ fn spawn_discovery(
                 generation,
                 PickerEvent::ReplaceRemotes {
                     generation,
-                    sessions: remote_items(remotes),
+                    sessions: remote_items(remotes, context.current_session.as_deref()),
                 },
             );
         }
@@ -708,7 +712,7 @@ fn spawn_refresh(
                 generation,
                 PickerEvent::ReplaceRemotes {
                     generation,
-                    sessions: remote_items(remotes),
+                    sessions: remote_items(remotes, context.current_session.as_deref()),
                 },
             ),
             Err(_) => {
@@ -720,7 +724,7 @@ fn spawn_refresh(
                         generation,
                         PickerEvent::Remotes {
                             generation,
-                            sessions: remote_items(cached),
+                            sessions: remote_items(cached, context.current_session.as_deref()),
                         },
                     );
                 }
@@ -747,16 +751,21 @@ fn send_if_current(
     }
 }
 
-fn remote_items(sessions: Vec<crate::core::session::TmuxSession>) -> Vec<SessionItem> {
+fn remote_items(
+    sessions: Vec<crate::core::session::TmuxSession>,
+    current_session: Option<&str>,
+) -> Vec<SessionItem> {
     sessions
         .into_iter()
         .map(|remote| {
+            let is_current = current_session == Some(remote.name.as_str());
             SessionItem::new(
                 remote.name,
                 "active".to_string(),
                 10,
                 SessionMetadata::new("active".to_string()).with_exists(true),
             )
+            .with_current(is_current)
             .with_timestamp(remote.last_attached)
         })
         .collect()

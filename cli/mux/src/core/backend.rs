@@ -48,6 +48,14 @@ pub trait SessionBackend: Send + Sync {
     fn switch_waits_for_close(&self, _session: &str) -> bool {
         false
     }
+    /// True when this backend explicitly owns a session row (such as a Mac
+    /// snapshot row when running on a remote Rex host) so lower-level plugins
+    /// like worktree discovery do not claim or recreate it.
+    fn owns_session(&self, _session: &str) -> bool {
+        false
+    }
+    /// Revoke an in-flight external switch handoff after cancel or timeout.
+    fn cancel_switch(&self) {}
     async fn new_session(&self, label: &str, path: Option<&str>) -> Result<()>;
     async fn kill_session(&self, session: &str) -> Result<()>;
     async fn rename_session(&self, session: &str, label: &str) -> Result<()>;

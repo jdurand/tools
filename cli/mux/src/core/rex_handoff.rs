@@ -41,6 +41,7 @@ if type(block_id) ~= "string" or block_id == "" then
 end
 
 local handled = false
+local selecting = false
 
 local function extract_session_id(title)
   if type(title) ~= "string" then return nil end
@@ -48,10 +49,12 @@ local function extract_session_id(title)
 end
 
 local function select_local(session_id)
-  if handled then return end
-  handled = true
-  if type(layer_id) == "string" and layer_id ~= "" then
-    pcall(function() rex.session.close_layer{ layer_id = layer_id } end)
+  if handled or selecting then return end
+  selecting = true
+  local current = rex.block.call("com.superlogical.terminal", "title", { block_id = block_id })
+  if not current or extract_session_id(current.title) ~= session_id then
+    selecting = false
+    return
   end
   local argv = { rex_bin }
   if type(client_id) == "string" and client_id ~= "" then
@@ -61,7 +64,16 @@ local function select_local(session_id)
   argv[#argv + 1] = "do"
   argv[#argv + 1] = "session.select"
   argv[#argv + 1] = "session_id=" .. session_id
-  rex.exec(argv, { timeout = 5, env = { REX_SERVER = false } })
+  local res, err = rex.exec(argv, { timeout = 5, env = { REX_SERVER = false } })
+  if not (res and res.ok) then
+    selecting = false
+    rex.log("warn", "mux local select failed: " .. tostring(err or (res and res.stderr) or "unknown error"))
+    return
+  end
+  handled = true
+  if type(layer_id) == "string" and layer_id ~= "" then
+    pcall(function() rex.session.close_layer{ layer_id = layer_id } end)
+  end
   rex.stop(0)
 end
 
@@ -189,11 +201,20 @@ impl RexHandoff {
         }
     }
 
-    pub fn is_remote_local_row(&self, session: &str, live_host_id: Option<&str>) -> Result<bool> {
-        if !self.is_remote_for(live_host_id) {
-            return Ok(false);
+    pub fn has_session(&self, session: &str) -> bool {
+        if session.contains(" (remote:") {
+            return false;
         }
-        Ok(self.match_session_id(session)?.is_some())
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .sessions
+                .iter()
+                .any(|item| item.label == session || item.id == session)
+        })
+    }
+
+    pub fn is_remote_local_row(&self, session: &str, live_host_id: Option<&str>) -> bool {
+        self.is_remote_for(live_host_id) && self.has_session(session)
     }
 
     pub fn previous_session(
@@ -237,7 +258,7 @@ impl RexHandoff {
             .is_some_and(|value| value.trim().eq_ignore_ascii_case(HANDOFF_OSC_TITLE))
     }
 
-    fn is_handoff_row_cached(&self, session: &str) -> bool {
+    pub fn is_snapshot_row_cached(&self, session: &str) -> bool {
         if self.snapshot.is_none() {
             return false;
         }
@@ -246,15 +267,24 @@ impl RexHandoff {
         } else {
             Self::osc_title_enabled()
         };
-        remote && self.match_session_id(session).ok().flatten().is_some()
+        remote && self.has_session(session)
     }
 
     pub fn needs_feedback(&self, session: &str) -> bool {
-        self.is_handoff_row_cached(session)
+        self.is_snapshot_row_cached(session)
     }
 
     pub fn waits_for_close(&self, session: &str) -> bool {
-        self.is_handoff_row_cached(session) && Self::osc_title_enabled()
+        self.is_snapshot_row_cached(session) && Self::osc_title_enabled()
+    }
+
+    pub fn clear_selection(&self) {
+        if !Self::osc_title_enabled() {
+            return;
+        }
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(b"\x1b]2;\x07");
+        let _ = stdout.flush();
     }
 
     pub fn emit_selection(&self, session: &str, live_host_id: Option<&str>) -> Result<bool> {
@@ -323,7 +353,7 @@ impl RexHandoff {
         for session in sessions {
             let source = if session.name.contains(" (remote:") {
                 "remote"
-            } else if self.match_session_id(&session.name).ok().flatten().is_some() {
+            } else if self.has_session(&session.name) {
                 "snapshot"
             } else {
                 "live"

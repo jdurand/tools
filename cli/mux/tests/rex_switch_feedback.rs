@@ -99,7 +99,9 @@ if target not in plain():
 os.write(fd, target.encode("utf-8"))
 read_for(0.3)
 os.write(fd, b"\r")
-read_for(0.6)
+deadline = time.time() + 2.0
+while time.time() < deadline and "Switching to" not in plain():
+    read_for(0.02)
 screen = plain()
 if "Switching to" not in screen:
     sys.stderr.write("switching state missing\n")
@@ -108,14 +110,21 @@ if "Switching to" not in screen:
 
 if mode == "osc":
     expected = b"\x1b]2;mux-rex-select:session:local-a\x07"
+    osc_deadline = time.time() + 1.0
+    while time.time() < osc_deadline and expected not in buf:
+        read_for(0.02)
     if expected not in buf:
         sys.stderr.write("osc title handoff missing from pty output\n")
         sys.stdout.write(repr(buf))
         sys.exit(1)
-    # Picker stays open waiting for the Mac watcher; Escape cancels cleanly.
+    # Picker stays open waiting for the Mac watcher; Escape cancels and revokes title.
     os.write(fd, b"\x1b")
-    read_for(0.4)
-    os.write(fd, b"\x15zz")
+    read_for(0.3)
+    if b"\x1b]2;\x07" not in buf:
+        sys.stderr.write("osc title clear missing after Escape cancel\n")
+        sys.stdout.write(repr(buf))
+        sys.exit(1)
+    os.write(fd, b"zz")
     read_for(0.4)
     after = plain()
     os.write(fd, b"\x1b")
@@ -125,12 +134,9 @@ if mode == "osc":
 
 if mode == "cancel":
     os.write(fd, b"\x1b")
-    read_for(0.4)
-    screen = plain()
-    if "Switching to" in screen.split("Switching to")[-1] and "api" not in screen:
-        pass
-    # After cancel the list should accept typing again.
-    os.write(fd, b"\x15zz")
+    read_for(0.3)
+    # After cancel the list should accept typing again without triggering Ctrl+U.
+    os.write(fd, b"zz")
     read_for(0.4)
     after = plain()
     os.write(fd, b"\x1b")

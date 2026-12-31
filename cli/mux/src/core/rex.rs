@@ -376,9 +376,9 @@ impl RexClient {
         sessions
     }
 
-    async fn is_snapshot_local_row(&self, session: &str) -> Result<bool> {
+    async fn is_snapshot_local_row(&self, session: &str) -> bool {
         let Ok(whoami) = self.current_whoami().await else {
-            return Ok(false);
+            return false;
         };
         self.handoff
             .is_remote_local_row(session, whoami["host_id"].as_str())
@@ -419,7 +419,7 @@ impl RexClient {
     }
 
     async fn inspect(&self, session: &str) -> Result<Value> {
-        if self.is_snapshot_local_row(session).await? {
+        if self.is_snapshot_local_row(session).await {
             return Err(anyhow!("Mac session '{session}' is not on this Rex server"));
         }
         let id = self.resolve_id(session).await?;
@@ -702,6 +702,9 @@ impl SessionBackend for RexClient {
     }
 
     async fn has_session(&self, session: &str) -> bool {
+        if self.is_snapshot_local_row(session).await {
+            return true;
+        }
         self.resolve_id(session).await.is_ok()
     }
 
@@ -718,7 +721,7 @@ impl SessionBackend for RexClient {
         // terminal, is proxied over SSH for remote rows, and can stall the
         // whole Rex app when the target block never answers. Worktree discovery
         // calls this for every session at startup, including with preview off.
-        if self.is_snapshot_local_row(session).await? {
+        if self.is_snapshot_local_row(session).await {
             return Ok(None);
         }
         let inspect = self.inspect(session).await?;
@@ -731,6 +734,14 @@ impl SessionBackend for RexClient {
 
     fn switch_waits_for_close(&self, session: &str) -> bool {
         self.handoff.waits_for_close(session)
+    }
+
+    fn owns_session(&self, session: &str) -> bool {
+        self.handoff.is_snapshot_row_cached(session)
+    }
+
+    fn cancel_switch(&self) {
+        self.handoff.clear_selection();
     }
 
     async fn switch_session(&self, session: &str) -> Result<()> {
@@ -765,7 +776,7 @@ impl SessionBackend for RexClient {
     }
 
     async fn kill_session(&self, session: &str) -> Result<()> {
-        if self.is_snapshot_local_row(session).await? {
+        if self.is_snapshot_local_row(session).await {
             return Err(anyhow!(
                 "Mac session '{session}' cannot be killed from this Rex server"
             ));
@@ -784,7 +795,7 @@ impl SessionBackend for RexClient {
     }
 
     async fn rename_session(&self, session: &str, label: &str) -> Result<()> {
-        if self.is_snapshot_local_row(session).await? {
+        if self.is_snapshot_local_row(session).await {
             return Err(anyhow!(
                 "Mac session '{session}' cannot be renamed from this Rex server"
             ));
@@ -812,8 +823,8 @@ impl SessionBackend for RexClient {
     }
 
     async fn capture_session(&self, session: &str) -> Result<String> {
-        if self.is_snapshot_local_row(session).await? {
-            return Ok(String::new());
+        if self.is_snapshot_local_row(session).await {
+            return Ok("Mac session (live preview unavailable from remote host)".to_string());
         }
         let remote = self.remote_target(session).0.cloned();
         let id = self.resolve_id(session).await?;
@@ -834,6 +845,9 @@ impl SessionBackend for RexClient {
     }
 
     async fn get_session_info(&self, session: &str) -> Result<(u32, bool)> {
+        if self.is_snapshot_local_row(session).await {
+            return Ok((0, false));
+        }
         let inspect = self.inspect(session).await?;
         Ok((
             inspect["windows"]
@@ -844,6 +858,9 @@ impl SessionBackend for RexClient {
     }
 
     async fn list_windows(&self, session: &str) -> Result<Vec<String>> {
+        if self.is_snapshot_local_row(session).await {
+            return Ok(Vec::new());
+        }
         let inspect = self.inspect(session).await?;
         let active = inspect["active_window_id"].as_str();
         Ok(inspect["windows"]
