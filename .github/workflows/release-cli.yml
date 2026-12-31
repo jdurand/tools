@@ -67,7 +67,7 @@ jobs:
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
 
@@ -104,7 +104,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.verify.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
@@ -124,7 +124,7 @@ jobs:
           cp "$bin" "${stage}/${BINARY}"
           tar -C "$stage" -czf "$name" "$BINARY"
           echo "packed ${name}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mux-${{ matrix.triple }}
           path: mux-v*.tar.gz
@@ -139,7 +139,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.verify.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
@@ -161,12 +161,12 @@ jobs:
             tar -C "$stage" -czf "$name" "$BINARY"
             echo "packed ${name}"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mux-aarch64-apple-darwin
           path: mux-v*-aarch64-apple-darwin.tar.gz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mux-x86_64-apple-darwin
           path: mux-v*-x86_64-apple-darwin.tar.gz
@@ -180,10 +180,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.verify.outputs.tag }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: mux-*
           merge-multiple: true
