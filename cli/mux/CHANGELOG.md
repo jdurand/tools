@@ -5,6 +5,14 @@ released version from Conventional Commits on `main`. Headings look like
 `## [0.1.0](compare-url) (YYYY-MM-DD)` or `## 0.1.0 (YYYY-MM-DD)` for the
 first release.
 
+## [0.3.0](https://github.com/jdurand/tools/compare/mux-v0.2.2...mux-v0.3.0) (2026-12-31)
+
+
+### Features
+
+* **mux:** add setup, toggle, doctor, and repair subcommands for Rex and tmux ([#5](https://github.com/jdurand/tools/issues/5)) ([8cf6a0c](https://github.com/jdurand/tools/commit/8cf6a0c01ee09b52d3a2b1bfe2e8357cd043ab7a))
+* **mux:** list and switch remote and local Rex sessions ([#3](https://github.com/jdurand/tools/issues/3)) ([5ad26d1](https://github.com/jdurand/tools/commit/5ad26d178d3b88e1b260c24ea00aa0383ac3dc4d))
+
 ## [0.2.2](https://github.com/jdurand/tools/compare/mux-v0.2.1...mux-v0.2.2) (2026-12-30)
 
 
