@@ -114,10 +114,9 @@ pub struct RexHandoff {
 }
 
 impl RexHandoff {
-    pub fn load(cli_value: Option<&str>) -> Self {
-        let raw = cli_value
-            .map(str::to_string)
-            .or_else(|| std::env::var(SNAPSHOT_ENV).ok())
+    pub fn from_env() -> Self {
+        let raw = std::env::var(SNAPSHOT_ENV)
+            .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         let (snapshot, error) = match raw {
@@ -212,10 +211,7 @@ impl RexHandoff {
             .map(|session| session.name.clone())
     }
 
-    pub fn remote_host_label(&self, whoami: &Value, configured_name: Option<&str>) -> String {
-        if let Some(name) = configured_name.filter(|name| !name.is_empty()) {
-            return name.to_string();
-        }
+    pub fn remote_host_label(&self, whoami: &Value) -> String {
         if let Some(name) = whoami["host"]
             .as_str()
             .or_else(|| whoami["hostname"].as_str())

@@ -50,9 +50,6 @@ fn default_state() -> &'static str {
         ],
         "clients": [
           {"client_id": "client:mac-app", "info": {"kind": "app"}, "principal": {"transport": "unix"}}
-        ],
-        "hosts": [
-          {"host": {"endpoints": ["ssh://user@192.0.2.10"], "id": "host:remote", "label": "user@192.0.2.10"}, "from": "home", "held": false}
         ]
       },
       "remote": {
@@ -66,8 +63,7 @@ fn default_state() -> &'static str {
         ],
         "clients": [
           {"client_id": "client:remote-app", "info": {"kind": "app"}, "principal": {"transport": "unix"}}
-        ],
-        "hosts": []
+        ]
       }
     }"#
 }
@@ -155,25 +151,6 @@ if cmd == "whoami":
     })
 elif cmd == "ls":
     dump({"sessions": host["sessions"]})
-elif cmd == "home":
-    dump({
-        "home": {
-            "this_machine": True,
-            "label": "",
-            "endpoint": host["endpoint"],
-            "host_id": "",
-            "source": "default",
-        },
-        "principal": {"transport": "unix"},
-        "account": "user",
-        "config": {},
-    })
-elif cmd == "hosts":
-    dump({
-        "home": {"this_machine": True, "reached": True, "endpoint": host["endpoint"]},
-        "hosts": host.get("hosts", []),
-        "warnings": [],
-    })
 elif cmd == "client":
     dump({"clients": host["clients"]})
 elif cmd == "do" or (len(filtered) >= 2 and filtered[1] == "do"):
@@ -229,14 +206,12 @@ fn mac_client(fake: &FakeRex) -> RexClient {
             server: "ssh://user@192.0.2.10".into(),
             timeout_ms: 750,
         }])
-        .with_snapshot(None)
 }
 
 fn remote_client(fake: &FakeRex) -> RexClient {
     RexClient::new()
         .with_binary(fake.binary.to_string_lossy().to_string())
         .with_remotes(Vec::new())
-        .with_snapshot(None)
 }
 
 fn names(sessions: &[tmux_session_manager::TmuxSession]) -> Vec<String> {
@@ -453,36 +428,7 @@ async fn corrupt_or_oversized_snapshot_falls_back_without_local_rows() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn remote_home_and_empty_hosts_do_not_reveal_mac_sessions() {
-    let _lock = ENV_LOCK.lock().unwrap();
-    let fake = FakeRex::new();
-    let _env = EnvGuard::set(&[
-        ("FAKE_REX_STATE", fake.state_path().display().to_string()),
-        ("FAKE_REX_LOG", fake.log_path().display().to_string()),
-    ]);
-    enter_remote(&fake);
-    std::env::remove_var("MUX_REX_SNAPSHOT");
-
-    let remote = remote_client(&fake);
-    let listed = names(
-        &remote
-            .get_session_context()
-            .await
-            .unwrap()
-            .all_tmux_sessions,
-    );
-    assert!(!listed.iter().any(|name| name == "dotfiles"), "{listed:?}");
-
-    let log = fs::read_to_string(fake.log_path()).unwrap();
-    assert!(
-        !log.contains("\"home\""),
-        "without a snapshot the remote picker must not treat rex home as the Mac: {log}"
-    );
-}
-
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn remote_to_local_reopen_preselects_the_previous_remote_session() {
+async fn remote_to_local_round_trip_restores_local_context() {
     let _lock = ENV_LOCK.lock().unwrap();
     let fake = FakeRex::new();
     let _env = EnvGuard::set(&[

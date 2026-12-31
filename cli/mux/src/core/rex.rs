@@ -100,7 +100,7 @@ impl RexClient {
         Self {
             binary,
             remotes: Vec::new(),
-            handoff: RexHandoff::load(None),
+            handoff: RexHandoff::from_env(),
             whoami_cache: tokio::sync::Mutex::new(None),
             list_cache: tokio::sync::Mutex::new(None),
             inspect_cache: tokio::sync::Mutex::new(HashMap::new()),
@@ -118,11 +118,6 @@ impl RexClient {
             .into_iter()
             .filter(|remote| !remote.name.trim().is_empty() && !remote.server.trim().is_empty())
             .collect();
-        self
-    }
-
-    pub fn with_snapshot(mut self, cli_value: Option<&str>) -> Self {
-        self.handoff = RexHandoff::load(cli_value);
         self
     }
 }
@@ -230,16 +225,6 @@ impl RexClient {
                     .map(|label| (Some(remote), label))
             })
             .unwrap_or((None, session))
-    }
-
-    fn configured_name_for_whoami(&self, whoami: &Value) -> Option<&str> {
-        let endpoint = whoami["endpoint"]
-            .as_str()
-            .or_else(|| whoami["server"].as_str())?;
-        self.remotes
-            .iter()
-            .find(|remote| servers_match(&remote.server, endpoint))
-            .map(|remote| remote.name.as_str())
     }
 
     fn sessions_from_list(listed: &Value, rename: impl Fn(&str) -> String) -> Vec<TmuxSession> {
@@ -376,9 +361,7 @@ impl RexClient {
         if let Ok(whoami) = self.current_whoami().await {
             if self.handoff.is_remote_for(whoami["host_id"].as_str()) {
                 if let Ok(listed) = self.local_session_list().await {
-                    let host = self
-                        .handoff
-                        .remote_host_label(&whoami, self.configured_name_for_whoami(&whoami));
+                    let host = self.handoff.remote_host_label(&whoami);
                     for session in
                         Self::sessions_from_list(&listed, |label| format!("{label} (remote:{host})"))
                     {
@@ -672,10 +655,8 @@ impl SessionBackend for RexClient {
         let listed = self.local_session_list().await?;
         let snapshot_remote = self.handoff.record_live_host(live_host_id);
 
-        let mut sessions = if snapshot_remote {
-            let host = self
-                .handoff
-                .remote_host_label(&whoami, self.configured_name_for_whoami(&whoami));
+        let sessions = if snapshot_remote {
+            let host = self.handoff.remote_host_label(&whoami);
             let mut merged = self.handoff.sessions();
             merged.extend(Self::sessions_from_list(&listed, |label| {
                 format!("{label} (remote:{host})")
@@ -710,8 +691,6 @@ impl SessionBackend for RexClient {
                         .map(str::to_string)
                 })
             });
-        // Keep session order intact (snapshot Mac rows first, remote rows after).
-        sessions.shrink_to_fit();
         Ok(SessionContext::new()
             .with_backend("rex")
             .with_current_session(current)
@@ -1024,25 +1003,6 @@ fn path_from_inspect(inspect: &Value) -> Option<String> {
     None
 }
 
-fn servers_match(left: &str, right: &str) -> bool {
-    normalize_server(left) == normalize_server(right)
-}
-
-fn normalize_server(value: &str) -> String {
-    let value = value
-        .trim()
-        .replace("%20", " ")
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
-    if let Some(path) = value.strip_prefix("unix://") {
-        format!("unix://{}", path.trim_start_matches('/'))
-    } else if let Some(path) = value.strip_prefix("unix:") {
-        format!("unix://{}", path.trim_start_matches('/'))
-    } else {
-        value
-    }
-}
-
 fn remote_host(name: &str) -> Option<&str> {
     name.rsplit_once(" (remote:")
         .and_then(|(_, host)| host.strip_suffix(')'))
@@ -1151,14 +1111,6 @@ mod tests {
             vec![("studio".into(), Some(Vec::new()))],
         );
         assert!(merged.is_empty());
-    }
-
-    #[test]
-    fn servers_match_decodes_spaces_in_unix_urls() {
-        assert!(servers_match(
-            "unix:///Users/example/Library/Application%20Support/rex/server.sock",
-            "unix:///Users/example/Library/Application Support/rex/server.sock"
-        ));
     }
 
     #[test]

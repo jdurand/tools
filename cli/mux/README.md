@@ -34,11 +34,13 @@ The footer shows one row of shortcut chips. On a narrow terminal or popup it dro
 
 ## Rex previous session
 
-After you switch Rex sessions with Mux, the picker stars the session you just
-left and puts it first. That includes local-to-local, local-to-remote, and
-remote-to-local switches. Mux stores both servers and session IDs, so renaming
-the previous session does not lose its place. Rex does not expose read-only
-focus history, so Mux cannot track switches made outside the picker.
+After you switch between local Rex sessions with Mux, the picker stars the
+session you just left and puts it first. Mux stores local switches by session
+ID, so renaming a local session does not lose its place. When opening the
+picker from a remote Rex session, the Mac snapshot carries the last focused
+local session label so it is preselected for switching back. Rex does not
+expose read-only focus history, so Mux cannot track switches made outside the
+picker.
 
 ## Rex remotes
 
