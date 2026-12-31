@@ -91,6 +91,38 @@ tailnet URL is not required for that switch.
 Selecting a remote session selects it in an app client connected to that remote
 host; if no app is connected there, the picker reports that explicitly.
 
+## Setup (Rex and tmux)
+
+To wire up the floating session picker in Rex or tmux without custom dotfiles:
+
+```bash
+# Rex: writes ~/.config/tmux-session-manager/rex.lua, includes it in init.lua,
+# binds ctrl+a>s (customize with --keybind or --keybind none), and reloads Rex
+mux setup rex
+
+# tmux: writes ~/.config/tmux-session-manager/tmux.conf (defining `@mux-toggle`),
+# sources it from tmux.conf, and binds `<prefix> s` to `run-shell -b "#{@mux-toggle}"`
+# (customize with --keybind or --keybind none; uses stock `display-popup` by default)
+mux setup tmux
+
+# tmux with floating `new-pane` support:
+mux setup tmux --floating-pane
+```
+
+Both commands support `--print` (preview the generated helper without writing
+files), `--module-only` (write only `~/.config/tmux-session-manager/{rex.lua,tmux.conf}`
+without editing `init.lua` / `tmux.conf` — ideal for managed dotfiles repos),
+`--config <path>`, and `--no-reload`.
+
+To diagnose or fix a broken Rex or tmux setup (missing/outdated helpers, stale
+binary paths, missing config includes, unsupported `--floating-pane` on stock
+tmux, or an unloaded Rex config):
+
+```bash
+mux doctor            # inspect all detected backends (or `mux doctor rex` / `mux doctor tmux`)
+mux repair            # repair all detected issues and re-verify (supports `--dry-run`)
+```
+
 ## Features
 
 - **Lightning Fast**: Native picker, first paint before discovery, concurrent plugin streaming

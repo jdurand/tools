@@ -1,6 +1,6 @@
 # tools
 
-Jim Durand's personal CLI tools and the shared libraries they use.
+My personal tools and libraries.
 
 ## Layout
 

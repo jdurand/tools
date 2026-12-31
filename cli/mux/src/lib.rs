@@ -1,7 +1,9 @@
 pub mod config;
 pub mod core;
+pub mod doctor;
 pub mod picker;
 pub mod plugins;
+pub mod setup;
 pub mod update;
 
 // Re-export commonly used items for testing
