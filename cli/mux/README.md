@@ -35,18 +35,49 @@ The footer shows one row of shortcut chips. On a narrow terminal or popup it dro
 ## Rex previous session
 
 After you switch between local Rex sessions with Mux, the picker stars the
-session you just left and puts it first. Mux stores the switch by session ID,
-so renaming the previous session does not lose its place. Rex does not expose
-read-only focus history, so Mux cannot track switches made outside the picker.
+session you just left and puts it first. Mux stores local switches by session
+ID, so renaming a local session does not lose its place. When opening the
+picker from a remote Rex session, the Mac snapshot carries the last focused
+local session label so it is preselected for switching back. Rex does not
+expose read-only focus history, so Mux cannot track switches made outside the
+picker.
 
 ## Rex remotes
 
-When using the Rex backend, configure remote Rex hosts in
-`~/.config/tmux-session-manager/config.json`. They are queried in parallel
-with the local server. Remote sessions are appended after local candidates and
-shown as cyan `↗ <session> (remote:<name>)` entries.
-The last successful remote listing is cached, so later picker launches show
-remote rows immediately while refreshing them in the background.
+When using the Rex backend, configure remote Rex hosts in the Mux config
+file. `$XDG_CONFIG_HOME/tmux-session-manager/config.json` wins when that
+variable is set. Otherwise the file is
+`~/.config/tmux-session-manager/config.json`. On macOS, if that file is
+absent, Mux also reads
+`~/Library/Application Support/tmux-session-manager/config.json`. Remote
+hosts are queried in parallel with the local server. Remote sessions stay labelled as cyan
+`↗ <session> (remote:<name>)` entries. Local sessions stay unlabelled.
+The last successful remote listing is cached under the Mux cache directory:
+`$XDG_CACHE_HOME/mux-session-manager` when set, otherwise
+`~/Library/Caches/mux-session-manager` on macOS and
+`~/.cache/mux-session-manager` on Linux.
+
+If the picker opens from a remote Rex session, it runs on that remote host.
+On a real Linux remote, `REX_SERVER` and `REX_CLIENT` are unset, `rex whoami`
+reports that host's own Unix socket with `principal.transport` of `unix`, and
+the Mac server is not reachable from the remote. Rex for Mac runs `init.lua`
+actions on the Mac, so the session-manager action calls
+`mux-session-manager rex-handoff snapshot` to capture the Mac's `rex whoami`
+and `rex ls`, passes it via `MUX_REX_SNAPSHOT` and `MUX_REX_HANDOFF=osc-title`,
+and starts a detached `mux-session-manager rex-handoff watch` process. Mux
+merges those local rows with the remote `rex ls` and preselects the previous
+local session. A snapshot whose `host_id` differs from the live `whoami` host
+id is remote context. `mux-session-manager --info --backend rex` prints the
+detected context, snapshot host, and whether each row came from the snapshot
+or the live server.
+
+Selecting a local session from the remote picker emits an OSC 2 title sequence
+(`mux-rex-select:<session_id>`) and keeps the switching spinner open until the
+detached Mac watcher receives the `terminal.title_changed` event over Rex's
+existing connection, closes the remote floating layer, and runs
+`rex -C <client_id> do session.select` on the Mac. Remote-to-remote selection
+still happens directly in the picker. A reverse forward or a same-account
+tailnet URL is not required for that switch.
 
 ```json
 {
@@ -204,7 +235,9 @@ The helper refuses a dirty tree, a branch other than `main`, an invalid or non-i
 - `tmuxinator`: Tmuxinator configuration sessions; Rex natively compiles supported YAML into sessions, windows, and panes
 
 **Dynamic Plugins** (runtime loading):
-- Drop `.so`/`.dylib` files in `~/.config/tmux-session-manager/plugins/`
+- Drop `.so`/`.dylib` files in `~/.config/tmux-session-manager/plugins`,
+  or under `$XDG_CONFIG_HOME/tmux-session-manager/plugins` when that
+  variable is set
 - No recompilation needed for new plugins
 - Example template: `make plugin-template`
 

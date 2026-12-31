@@ -197,6 +197,8 @@ impl SessionPlugin for WorktreePlugin {
                     let tmux_safe_name = self.get_backend_safe_name(&worktree_name);
                     if discovered_worktrees.contains(&worktree_name)
                         || discovered_worktrees.contains(&tmux_safe_name)
+                        || self.backend.owns_session(&worktree_name)
+                        || self.backend.owns_session(&tmux_safe_name)
                     {
                         continue;
                     }
@@ -294,6 +296,13 @@ impl SessionPlugin for WorktreePlugin {
         }
 
         Err(anyhow!("Worktree not found for session: {}", session_name))
+    }
+
+    async fn can_handle(&self, session_name: &str, context: &SessionContext) -> bool {
+        if self.backend.owns_session(session_name) {
+            return false;
+        }
+        self.resolve(session_name, context).await.is_ok()
     }
 
     async fn switch(&self, session_name: &str, metadata: &SessionMetadata) -> Result<()> {

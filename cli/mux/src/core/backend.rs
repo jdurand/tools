@@ -37,6 +37,25 @@ pub trait SessionBackend: Send + Sync {
     async fn has_session(&self, session: &str) -> bool;
     async fn get_session_path(&self, session: &str) -> Result<Option<String>>;
     async fn switch_session(&self, session: &str) -> Result<()>;
+    /// Remote switches and Mac handoff can take long enough that the picker
+    /// should stay up and show progress. Local switches stay immediate.
+    fn switch_needs_feedback(&self, _session: &str) -> bool {
+        false
+    }
+    /// True when the switch hands control to an external watcher (such as Rex's
+    /// Mac-side OSC-title watcher) that will close the picker layer once the
+    /// client has switched.
+    fn switch_waits_for_close(&self, _session: &str) -> bool {
+        false
+    }
+    /// True when this backend explicitly owns a session row (such as a Mac
+    /// snapshot row when running on a remote Rex host) so lower-level plugins
+    /// like worktree discovery do not claim or recreate it.
+    fn owns_session(&self, _session: &str) -> bool {
+        false
+    }
+    /// Revoke an in-flight external switch handoff after cancel or timeout.
+    fn cancel_switch(&self) {}
     async fn new_session(&self, label: &str, path: Option<&str>) -> Result<()>;
     async fn kill_session(&self, session: &str) -> Result<()>;
     async fn rename_session(&self, session: &str, label: &str) -> Result<()>;

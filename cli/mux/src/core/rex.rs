@@ -4,8 +4,7 @@ use chrono::{Duration, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration as StdDuration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,6 +13,7 @@ use tokio::task::JoinSet;
 
 use crate::config::RexRemote;
 use crate::core::backend::{BackendKind, SessionBackend};
+use crate::core::rex_handoff::RexHandoff;
 use crate::core::session::{is_floating_session, SessionContext, TmuxSession};
 use crate::core::tmuxinator_config::TmuxinatorProject;
 
@@ -23,7 +23,7 @@ const REX_FALLBACK: &str =
 const LOCAL_COMMAND_TIMEOUT_MS: u64 = 2_000;
 /// Remote picker RPCs get a hard kill deadline even when `rex --timeout` is ignored.
 const REMOTE_HARD_TIMEOUT_MS: u64 = 500;
-const INSPECT_CACHE_TTL: StdDuration = StdDuration::from_millis(1500);
+const CACHE_TTL: StdDuration = StdDuration::from_millis(1500);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RemoteSessionCache {
@@ -84,6 +84,8 @@ impl LocalSessionSwitch {
 pub struct RexClient {
     binary: String,
     remotes: Vec<RexRemote>,
+    handoff: RexHandoff,
+    whoami_cache: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
     list_cache: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
     inspect_cache: tokio::sync::Mutex<HashMap<String, (std::time::Instant, Value)>>,
 }
@@ -98,16 +100,25 @@ impl RexClient {
         Self {
             binary,
             remotes: Vec::new(),
+            handoff: RexHandoff::from_env(),
+            whoami_cache: tokio::sync::Mutex::new(None),
             list_cache: tokio::sync::Mutex::new(None),
             inspect_cache: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_binary(binary: impl Into<String>) -> Self {
-        let mut client = Self::new();
-        client.binary = binary.into();
-        client
+    #[allow(dead_code)]
+    pub fn with_binary(mut self, binary: impl Into<String>) -> Self {
+        self.binary = binary.into();
+        self
+    }
+
+    pub fn with_remotes(mut self, remotes: Vec<RexRemote>) -> Self {
+        self.remotes = remotes
+            .into_iter()
+            .filter(|remote| !remote.name.trim().is_empty() && !remote.server.trim().is_empty())
+            .collect();
+        self
     }
 }
 
@@ -118,14 +129,6 @@ impl Default for RexClient {
 }
 
 impl RexClient {
-    pub fn with_remotes(mut self, remotes: Vec<RexRemote>) -> Self {
-        self.remotes = remotes
-            .into_iter()
-            .filter(|remote| !remote.name.trim().is_empty() && !remote.server.trim().is_empty())
-            .collect();
-        self
-    }
-
     async fn output(&self, args: &[&str]) -> Result<String> {
         self.output_with_timeout(args, LOCAL_COMMAND_TIMEOUT_MS)
             .await
@@ -150,10 +153,25 @@ impl RexClient {
         serde_json::from_str(&self.output(args).await?).context("Rex returned invalid JSON")
     }
 
+    async fn current_whoami(&self) -> Result<Value> {
+        {
+            let cache = self.whoami_cache.lock().await;
+            if let Some((stored_at, value)) = cache.as_ref() {
+                if stored_at.elapsed() < CACHE_TTL {
+                    return Ok(value.clone());
+                }
+            }
+        }
+        let whoami = self.json(&["whoami", "--json"]).await?;
+        self.handoff.record_live_host(whoami["host_id"].as_str());
+        *self.whoami_cache.lock().await = Some((std::time::Instant::now(), whoami.clone()));
+        Ok(whoami)
+    }
+
     async fn local_session_list(&self) -> Result<Value> {
         let mut cache = self.list_cache.lock().await;
         if let Some((stored_at, value)) = cache.as_ref() {
-            if stored_at.elapsed() < StdDuration::from_millis(1500) {
+            if stored_at.elapsed() < CACHE_TTL {
                 return Ok(value.clone());
             }
         }
@@ -164,6 +182,7 @@ impl RexClient {
 
     async fn invalidate_list_cache(&self) {
         *self.list_cache.lock().await = None;
+        *self.whoami_cache.lock().await = None;
     }
 
     async fn json_for_server(&self, server: &str, timeout_ms: u64, args: &[&str]) -> Result<Value> {
@@ -182,7 +201,7 @@ impl RexClient {
         cmd.arg("--server")
             .arg(server)
             .arg("--timeout")
-            .arg(format!("{}ms", budget))
+            .arg(format!("{budget}ms"))
             .args(args);
         let output = run_rex_command(cmd, budget)
             .await
@@ -208,13 +227,37 @@ impl RexClient {
             .unwrap_or((None, session))
     }
 
+    fn sessions_from_list(listed: &Value, rename: impl Fn(&str) -> String) -> Vec<TmuxSession> {
+        listed["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, item)| {
+                let id = item["session_id"].as_str().unwrap_or_default().to_string();
+                let label = item["label"].as_str().unwrap_or(&id).to_string();
+                // The picker does not need window counts while listing. Avoid an
+                // inspect request for every Rex session on each picker launch;
+                // previews fetch detailed session information on demand.
+                TmuxSession {
+                    id,
+                    name: rename(&label),
+                    last_attached: Utc::now() - Duration::seconds(index as i64),
+                    windows: 0,
+                    attached: false,
+                    current_path: path_from_json(item),
+                }
+            })
+            .collect()
+    }
+
     async fn remote_sessions(binary: String, remote: RexRemote) -> Result<Vec<TmuxSession>> {
         let budget = remote_budget(remote.timeout_ms);
         let mut cmd = Command::new(binary);
         cmd.arg("--server")
             .arg(&remote.server)
             .arg("--timeout")
-            .arg(format!("{}ms", budget))
+            .arg(format!("{budget}ms"))
             .args(["ls", "--json"]);
         let output = run_rex_command(cmd, budget)
             .await
@@ -224,27 +267,14 @@ impl RexClient {
         }
         let listed: Value =
             serde_json::from_slice(&output.stdout).context("Rex remote returned invalid JSON")?;
-        Ok(listed["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(index, item)| {
-                let id = item["session_id"].as_str().unwrap_or_default().to_string();
-                let label = item["label"].as_str().unwrap_or(&id).to_string();
-                TmuxSession {
-                    id,
-                    name: format!("{} (remote:{})", label, remote.name),
-                    last_attached: Utc::now() - Duration::seconds(index as i64),
-                    windows: 0,
-                    attached: false,
-                    current_path: path_from_json(item),
-                }
-            })
-            .collect())
+        Ok(Self::sessions_from_list(&listed, |label| {
+            format!("{label} (remote:{})", remote.name)
+        }))
     }
 
     fn cache_dir() -> Option<PathBuf> {
+        // `$XDG_CACHE_HOME` wins. Otherwise macOS uses `~/Library/Caches` and
+        // Linux uses `~/.cache`.
         std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .or_else(dirs::cache_dir)
@@ -321,18 +351,45 @@ impl RexClient {
         }
 
         let any_success = refreshed.iter().any(|(_, result)| result.is_some());
-        let sessions = merge_remote_listings(cached, refreshed);
+        let mut sessions = merge_remote_listings(cached, refreshed);
         if any_success {
             Self::write_cached_sessions(&sessions).await;
         }
+
+        // In remote-snapshot context, keep this remote host's own sessions in
+        // the remote refresh result so `ReplaceRemotes` preserves them.
+        if let Ok(whoami) = self.current_whoami().await {
+            if self.handoff.is_remote_for(whoami["host_id"].as_str()) {
+                if let Ok(listed) = self.local_session_list().await {
+                    let host = self.handoff.remote_host_label(&whoami);
+                    for session in
+                        Self::sessions_from_list(&listed, |label| format!("{label} (remote:{host})"))
+                    {
+                        if !sessions.iter().any(|existing| existing.name == session.name) {
+                            sessions.push(session);
+                        }
+                    }
+                }
+            }
+        }
+
         sessions
+    }
+
+    async fn is_snapshot_local_row(&self, session: &str) -> bool {
+        let Ok(whoami) = self.current_whoami().await else {
+            return false;
+        };
+        self.handoff
+            .is_remote_local_row(session, whoami["host_id"].as_str())
     }
 
     async fn resolve_id(&self, session: &str) -> Result<String> {
         if session.starts_with("session:") {
             return Ok(session.to_string());
         }
-        let (remote, label) = self.remote_target(session);
+        let (remote, configured_label) = self.remote_target(session);
+        let label = remote_session_label(session).unwrap_or(configured_label);
         let sessions = match remote {
             Some(remote) => {
                 self.json_for_server(&remote.server, remote.timeout_ms, &["ls", "--json"])
@@ -344,7 +401,9 @@ impl RexClient {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|item| item["label"].as_str() == Some(label))
+            .filter(|item| {
+                item["label"].as_str() == Some(label) || item["label"].as_str() == Some(session)
+            })
             .collect();
         match matches.as_slice() {
             [item] => item["session_id"]
@@ -360,6 +419,9 @@ impl RexClient {
     }
 
     async fn inspect(&self, session: &str) -> Result<Value> {
+        if self.is_snapshot_local_row(session).await {
+            return Err(anyhow!("Mac session '{session}' is not on this Rex server"));
+        }
         let id = self.resolve_id(session).await?;
         let (remote, _) = self.remote_target(session);
         let cache_key = match remote {
@@ -369,7 +431,7 @@ impl RexClient {
         {
             let cache = self.inspect_cache.lock().await;
             if let Some((stored_at, value)) = cache.get(&cache_key) {
-                if stored_at.elapsed() < INSPECT_CACHE_TTL {
+                if stored_at.elapsed() < CACHE_TTL {
                     return Ok(value.clone());
                 }
             }
@@ -421,10 +483,32 @@ impl RexClient {
             self.json(&["client", "ls", "--all", "--json"]).await?
         };
         let requested = std::env::var("REX_CLIENT").ok();
-        let app = clients["clients"].as_array().into_iter().flatten().find(|client| {
-            client["info"]["kind"].as_str() == Some("app") && requested.as_deref().is_none_or(|id| client["client_id"].as_str() == Some(id))
-                && (requested.is_some() || client["principal"]["transport"].as_str() == Some("unix"))
-        }).ok_or_else(|| anyhow!("No local Rex app client is attached to this session; set REX_CLIENT to select one"))?;
+        let apps: Vec<&Value> = clients["clients"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|client| client["info"]["kind"].as_str() == Some("app"))
+            .collect();
+        let app = if let Some(ref id) = requested {
+            apps.iter()
+                .copied()
+                .find(|client| client["client_id"].as_str() == Some(id.as_str()))
+        } else {
+            apps.iter()
+                .copied()
+                .find(|client| client["principal"]["transport"].as_str() == Some("unix"))
+                .or_else(|| {
+                    self.handoff
+                        .is_remote_for(whoami["host_id"].as_str())
+                        .then(|| apps.first().copied())
+                        .flatten()
+                })
+        }
+        .ok_or_else(|| {
+            anyhow!(
+                "No local Rex app client is attached to this session; set REX_CLIENT to select one"
+            )
+        })?;
         let client_id = app["client_id"]
             .as_str()
             .ok_or_else(|| anyhow!("Rex app client has no ID"))?;
@@ -449,6 +533,7 @@ impl RexClient {
                 .save();
             }
         }
+        self.invalidate_list_cache().await;
         Ok(())
     }
 
@@ -479,7 +564,7 @@ impl RexClient {
         cmd.arg("--server")
             .arg(&remote.server)
             .arg("--timeout")
-            .arg(format!("{}ms", budget))
+            .arg(format!("{budget}ms"))
             .arg("--client")
             .arg(client_id)
             .args([
@@ -536,6 +621,19 @@ impl RexClient {
         }
         Ok(serde_json::from_slice(&output.stdout)?)
     }
+
+    pub async fn context_diagnostics(&self) -> String {
+        let whoami = self.current_whoami().await.unwrap_or(Value::Null);
+        let context = self.get_session_context().await.ok();
+        let sessions = context
+            .as_ref()
+            .map(|ctx| ctx.all_tmux_sessions.as_slice())
+            .unwrap_or(&[]);
+        let previous = context
+            .as_ref()
+            .and_then(|ctx| ctx.previous_session.as_deref());
+        self.handoff.diagnostics(&whoami, sessions, previous)
+    }
 }
 
 #[async_trait]
@@ -551,47 +649,48 @@ impl SessionBackend for RexClient {
     }
 
     async fn get_session_context(&self) -> Result<SessionContext> {
-        let whoami = self.json(&["whoami", "--json"]).await?;
+        let whoami = self.current_whoami().await?;
         let current_id = whoami["session_id"].as_str().map(str::to_string);
+        let live_host_id = whoami["host_id"].as_str();
         let listed = self.local_session_list().await?;
-        let mut sessions = Vec::new();
-        for (index, item) in listed["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let id = item["session_id"].as_str().unwrap_or_default().to_string();
-            let label = item["label"].as_str().unwrap_or(&id).to_string();
-            // The picker does not need window counts while listing. Avoid an
-            // inspect request for every Rex session on each picker launch;
-            // previews fetch detailed session information on demand.
-            sessions.push(TmuxSession {
-                id,
-                name: label,
-                last_attached: Utc::now() - Duration::seconds(index as i64),
-                windows: 0,
-                attached: false,
-                current_path: path_from_json(item),
-            });
-        }
+        let snapshot_remote = self.handoff.record_live_host(live_host_id);
+
+        let sessions = if snapshot_remote {
+            let host = self.handoff.remote_host_label(&whoami);
+            let mut merged = self.handoff.sessions();
+            merged.extend(Self::sessions_from_list(&listed, |label| {
+                format!("{label} (remote:{host})")
+            }));
+            merged
+        } else {
+            Self::sessions_from_list(&listed, str::to_string)
+        };
+
         let current = current_id.as_ref().and_then(|id| {
             sessions
                 .iter()
-                .find(|session| &session.id == id)
+                .find(|session| {
+                    session.id == *id && (!snapshot_remote || session.name.contains(" (remote:"))
+                })
+                .or_else(|| sessions.iter().find(|session| &session.id == id))
                 .map(|session| session.name.clone())
         });
         let (active_sessions, scratch_sessions) = Self::categorize(&sessions, &current);
-        let previous_session = LocalSessionSwitch::load().and_then(|last_switch| {
-            last_switch
-                .previous_session(
-                    whoami["host_id"].as_str(),
-                    std::env::var("REX_CLIENT").ok().as_deref(),
-                    current_id.as_deref(),
-                    &sessions,
-                )
-                .map(str::to_string)
-        });
+        let previous_session = self
+            .handoff
+            .previous_session(&sessions, live_host_id)
+            .or_else(|| {
+                LocalSessionSwitch::load().and_then(|last_switch| {
+                    last_switch
+                        .previous_session(
+                            live_host_id,
+                            std::env::var("REX_CLIENT").ok().as_deref(),
+                            current_id.as_deref(),
+                            &sessions,
+                        )
+                        .map(str::to_string)
+                })
+            });
         Ok(SessionContext::new()
             .with_backend("rex")
             .with_current_session(current)
@@ -603,6 +702,9 @@ impl SessionBackend for RexClient {
     }
 
     async fn has_session(&self, session: &str) -> bool {
+        if self.is_snapshot_local_row(session).await {
+            return true;
+        }
         self.resolve_id(session).await.is_ok()
     }
 
@@ -619,11 +721,41 @@ impl SessionBackend for RexClient {
         // terminal, is proxied over SSH for remote rows, and can stall the
         // whole Rex app when the target block never answers. Worktree discovery
         // calls this for every session at startup, including with preview off.
+        if self.is_snapshot_local_row(session).await {
+            return Ok(None);
+        }
         let inspect = self.inspect(session).await?;
         Ok(path_from_inspect(&inspect))
     }
 
+    fn switch_needs_feedback(&self, session: &str) -> bool {
+        session.contains(" (remote:") || self.handoff.needs_feedback(session)
+    }
+
+    fn switch_waits_for_close(&self, session: &str) -> bool {
+        self.handoff.waits_for_close(session)
+    }
+
+    fn owns_session(&self, session: &str) -> bool {
+        self.handoff.is_snapshot_row_cached(session)
+    }
+
+    fn cancel_switch(&self) {
+        self.handoff.clear_selection();
+    }
+
     async fn switch_session(&self, session: &str) -> Result<()> {
+        let live_host_id = self
+            .current_whoami()
+            .await
+            .ok()
+            .and_then(|whoami| whoami["host_id"].as_str().map(str::to_string));
+        if self
+            .handoff
+            .emit_selection(session, live_host_id.as_deref())?
+        {
+            return Ok(());
+        }
         let remote = self.remote_target(session).0.cloned();
         let id = self.resolve_id(session).await?;
         match remote {
@@ -642,15 +774,32 @@ impl SessionBackend for RexClient {
         self.invalidate_list_cache().await;
         result
     }
+
     async fn kill_session(&self, session: &str) -> Result<()> {
-        let result = self
-            .output(&["kill", &self.resolve_id(session).await?])
-            .await
-            .map(|_| ());
+        if self.is_snapshot_local_row(session).await {
+            return Err(anyhow!(
+                "Mac session '{session}' cannot be killed from this Rex server"
+            ));
+        }
+        let remote = self.remote_target(session).0.cloned();
+        let id = self.resolve_id(session).await?;
+        let result = match remote {
+            Some(remote) => self
+                .output_for_server(&remote.server, remote.timeout_ms, &["kill", &id])
+                .await
+                .map(|_| ()),
+            None => self.output(&["kill", &id]).await.map(|_| ()),
+        };
         self.invalidate_list_cache().await;
         result
     }
+
     async fn rename_session(&self, session: &str, label: &str) -> Result<()> {
+        if self.is_snapshot_local_row(session).await {
+            return Err(anyhow!(
+                "Mac session '{session}' cannot be renamed from this Rex server"
+            ));
+        }
         let remote = self.remote_target(session).0.cloned();
         let id = self.resolve_id(session).await?;
         // Rex documents `rex session rename [SESSION] LABEL`.
@@ -672,7 +821,11 @@ impl SessionBackend for RexClient {
         self.invalidate_list_cache().await;
         result
     }
+
     async fn capture_session(&self, session: &str) -> Result<String> {
+        if self.is_snapshot_local_row(session).await {
+            return Ok("Mac session (live preview unavailable from remote host)".to_string());
+        }
         let remote = self.remote_target(session).0.cloned();
         let id = self.resolve_id(session).await?;
         match remote {
@@ -690,7 +843,11 @@ impl SessionBackend for RexClient {
             }
         }
     }
+
     async fn get_session_info(&self, session: &str) -> Result<(u32, bool)> {
+        if self.is_snapshot_local_row(session).await {
+            return Ok((0, false));
+        }
         let inspect = self.inspect(session).await?;
         Ok((
             inspect["windows"]
@@ -699,7 +856,11 @@ impl SessionBackend for RexClient {
             false,
         ))
     }
+
     async fn list_windows(&self, session: &str) -> Result<Vec<String>> {
+        if self.is_snapshot_local_row(session).await {
+            return Ok(Vec::new());
+        }
         let inspect = self.inspect(session).await?;
         let active = inspect["active_window_id"].as_str();
         Ok(inspect["windows"]
@@ -721,6 +882,7 @@ impl SessionBackend for RexClient {
             })
             .collect())
     }
+
     async fn create_project(&self, project: &TmuxinatorProject) -> Result<()> {
         let created = self.create_from_request(project).await?;
         self.invalidate_list_cache().await;
@@ -753,6 +915,7 @@ impl SessionBackend for RexClient {
         }
         Ok(())
     }
+
     fn sanitize_session_name(&self, name: &str) -> String {
         name.to_string()
     }
@@ -860,6 +1023,11 @@ fn path_from_inspect(inspect: &Value) -> Option<String> {
 fn remote_host(name: &str) -> Option<&str> {
     name.rsplit_once(" (remote:")
         .and_then(|(_, host)| host.strip_suffix(')'))
+}
+
+fn remote_session_label(name: &str) -> Option<&str> {
+    name.rsplit_once(" (remote:")
+        .and_then(|(label, host)| host.strip_suffix(')').map(|_| label))
 }
 
 fn merge_remote_listings(
@@ -1121,7 +1289,7 @@ else:
         )
         .unwrap();
         let rex = write_fake_rex(dir.path(), &log, &state);
-        let client = RexClient::with_binary(rex.to_string_lossy().to_string());
+        let client = RexClient::new().with_binary(rex.to_string_lossy().to_string());
         client.rename_session("notes", "journal").await.unwrap();
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(
@@ -1153,13 +1321,13 @@ else:
         )
         .unwrap();
         let rex = write_fake_rex(dir.path(), &log, &state);
-        let client = RexClient::with_binary(rex.to_string_lossy().to_string()).with_remotes(vec![
-            crate::config::RexRemote {
+        let client = RexClient::new()
+            .with_binary(rex.to_string_lossy().to_string())
+            .with_remotes(vec![crate::config::RexRemote {
                 name: "studio".into(),
                 server: "studio".into(),
                 timeout_ms: 750,
-            },
-        ]);
+            }]);
         client
             .rename_session("api (remote:studio)", "web (remote:studio)")
             .await

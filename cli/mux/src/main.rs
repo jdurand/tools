@@ -32,6 +32,16 @@ async fn main() -> Result<()> {
         }
     }
 
+    if let Some(parsed) = core::rex_handoff::parse_command(&argv) {
+        match parsed {
+            Ok(command) => return core::rex_handoff::run_command(command).await,
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        }
+    }
+
     let matches = Command::new(update::invoked_name())
         .version(env!("CARGO_PKG_VERSION"))
         .author("Jim Durand <hello@jdurand.com>")
@@ -243,6 +253,13 @@ async fn info_command(plugin_manager: &PluginManager, backend: &dyn SessionBacke
     println!("Current session: {}", current_session);
     println!("Working directory: {}", std::env::current_dir()?.display());
     println!();
+
+    if backend.kind() == core::backend::BackendKind::Rex {
+        let config = Config::load().await?;
+        let client = RexClient::new().with_remotes(config.rex_remotes);
+        println!("{}", client.context_diagnostics().await);
+        println!();
+    }
 
     println!("Plugin loading:");
     println!("---------------");

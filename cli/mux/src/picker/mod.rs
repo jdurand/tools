@@ -69,6 +69,10 @@ enum PickerEvent {
         context: SessionContext,
     },
     Update(UpdateMsg),
+    SwitchFinished {
+        generation: u64,
+        result: Result<(), String>,
+    },
 }
 
 enum UpdateMsg {
@@ -194,6 +198,10 @@ pub async fn run(
     let mut preview_deadline: Option<Instant> = None;
     let mut preview_target: Option<String> = None;
     let mut dirty = true;
+    let mut switch_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut switch_generation = 0u64;
+    let mut switch_wait_timeout: Option<Instant> = None;
+    let mut switch_waits_for_close = false;
 
     loop {
         if dirty {
@@ -201,16 +209,20 @@ pub async fn run(
             dirty = false;
         }
 
-        let timeout = preview_deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_millis(50));
+        let timeout = if state.switching.is_some() {
+            Duration::from_millis(90)
+        } else {
+            preview_deadline
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(50))
+        };
 
         tokio::select! {
             maybe_event = rx.recv() => {
                 let Some(event) = maybe_event else { break; };
                 match event {
                     PickerEvent::Input(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                        if handle_key(
+                        match handle_key(
                             key,
                             &mut state,
                             PickerRuntime {
@@ -227,7 +239,46 @@ pub async fn run(
                         )
                         .await?
                         {
-                            break;
+                            KeyOutcome::Exit => break,
+                            KeyOutcome::Stay => {}
+                            KeyOutcome::CancelSwitch => {
+                                if let Some(task) = switch_task.take() {
+                                    task.abort();
+                                }
+                                if switch_waits_for_close {
+                                    backend.cancel_switch();
+                                }
+                                switch_generation = switch_generation.wrapping_add(1);
+                                switch_wait_timeout = None;
+                                switch_waits_for_close = false;
+                                state.switching = None;
+                                state.status = None;
+                            }
+                            KeyOutcome::StartSwitch {
+                                name,
+                                host,
+                                waits_for_close,
+                            } => {
+                                switch_generation = switch_generation.wrapping_add(1);
+                                let generation = switch_generation;
+                                switch_wait_timeout = None;
+                                switch_waits_for_close = waits_for_close;
+                                state.status = None;
+                                state.switching = Some(crate::picker::state::Switching {
+                                    name: name.clone(),
+                                    host,
+                                });
+                                let plugin_manager = plugin_manager.clone();
+                                let context = context.clone();
+                                let tx = tx.clone();
+                                switch_task = Some(tokio::spawn(async move {
+                                    let result = plugin_manager
+                                        .switch_to_session(&name, &context)
+                                        .await
+                                        .map_err(|error| error.to_string());
+                                    let _ = tx.send(PickerEvent::SwitchFinished { generation, result });
+                                }));
+                            }
                         }
                         schedule_preview(
                             &state,
@@ -364,6 +415,29 @@ pub async fn run(
                             dirty = true;
                         }
                     }
+                    PickerEvent::SwitchFinished { generation, result } => {
+                        if generation != switch_generation || state.switching.is_none() {
+                            continue;
+                        }
+                        switch_task = None;
+                        match result {
+                            Ok(()) => {
+                                if switch_waits_for_close {
+                                    switch_wait_timeout =
+                                        Some(Instant::now() + Duration::from_secs(4));
+                                } else {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                state.switching = None;
+                                switch_wait_timeout = None;
+                                switch_waits_for_close = false;
+                                state.status = Some(format!("switch failed: {error}"));
+                            }
+                        }
+                        dirty = true;
+                    }
                     PickerEvent::Preview {
                         name,
                         generation,
@@ -391,8 +465,16 @@ pub async fn run(
                 }
             }
             _ = tokio::time::sleep(timeout) => {
-                if state.loading || state.update.busy() {
+                if state.loading || state.update.busy() || state.switching.is_some() {
                     state.tick_spinner();
+                    dirty = true;
+                }
+                if switch_wait_timeout.is_some_and(|deadline| Instant::now() >= deadline) {
+                    backend.cancel_switch();
+                    switch_wait_timeout = None;
+                    switch_waits_for_close = false;
+                    state.switching = None;
+                    state.status = Some("switch failed: Mac client did not respond".into());
                     dirty = true;
                 }
                 let before = state.update.transient.clone();
@@ -521,7 +603,7 @@ fn spawn_discovery(
                 generation,
                 PickerEvent::Remotes {
                     generation,
-                    sessions: remote_items(cached_remotes),
+                    sessions: remote_items(cached_remotes, context.current_session.as_deref()),
                 },
             );
         }
@@ -551,7 +633,7 @@ fn spawn_discovery(
                 generation,
                 PickerEvent::ReplaceRemotes {
                     generation,
-                    sessions: remote_items(remotes),
+                    sessions: remote_items(remotes, context.current_session.as_deref()),
                 },
             );
         }
@@ -630,7 +712,7 @@ fn spawn_refresh(
                 generation,
                 PickerEvent::ReplaceRemotes {
                     generation,
-                    sessions: remote_items(remotes),
+                    sessions: remote_items(remotes, context.current_session.as_deref()),
                 },
             ),
             Err(_) => {
@@ -642,7 +724,7 @@ fn spawn_refresh(
                         generation,
                         PickerEvent::Remotes {
                             generation,
-                            sessions: remote_items(cached),
+                            sessions: remote_items(cached, context.current_session.as_deref()),
                         },
                     );
                 }
@@ -669,16 +751,21 @@ fn send_if_current(
     }
 }
 
-fn remote_items(sessions: Vec<crate::core::session::TmuxSession>) -> Vec<SessionItem> {
+fn remote_items(
+    sessions: Vec<crate::core::session::TmuxSession>,
+    current_session: Option<&str>,
+) -> Vec<SessionItem> {
     sessions
         .into_iter()
         .map(|remote| {
+            let is_current = current_session == Some(remote.name.as_str());
             SessionItem::new(
                 remote.name,
                 "active".to_string(),
                 10,
                 SessionMetadata::new("active".to_string()).with_exists(true),
             )
+            .with_current(is_current)
             .with_timestamp(remote.last_attached)
         })
         .collect()
@@ -778,21 +865,55 @@ fn schedule_preview(
     }
 }
 
+enum KeyOutcome {
+    Stay,
+    Exit,
+    CancelSwitch,
+    StartSwitch {
+        name: String,
+        host: Option<String>,
+        waits_for_close: bool,
+    },
+}
+
+fn switch_host(name: &str) -> Option<String> {
+    name.rsplit_once(" (remote:")
+        .and_then(|(_, host)| host.strip_suffix(')'))
+        .map(str::to_string)
+}
+
 async fn handle_key(
     key: KeyEvent,
     state: &mut PickerState,
     mut runtime: PickerRuntime<'_>,
-) -> Result<bool> {
+) -> Result<KeyOutcome> {
+    if state.switching.is_some() {
+        return Ok(match key.code {
+            KeyCode::Esc => KeyOutcome::CancelSwitch,
+            KeyCode::Char('?') => {
+                state.toggle_help();
+                KeyOutcome::Stay
+            }
+            _ => KeyOutcome::Stay,
+        });
+    }
+
     if state.help_visible {
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter) {
             state.help_visible = false;
         }
-        return Ok(false);
+        return Ok(KeyOutcome::Stay);
     }
 
     match state.mode {
         InputMode::NewSession | InputMode::Rename => {
-            return handle_prompt_key(key, state, runtime).await;
+            return handle_prompt_key(key, state, runtime).await.map(|exit| {
+                if exit {
+                    KeyOutcome::Exit
+                } else {
+                    KeyOutcome::Stay
+                }
+            });
         }
         _ => {}
     }
@@ -832,7 +953,7 @@ async fn handle_key(
             state.pending_name = None;
             state.mode = InputMode::Search;
         }
-        return Ok(false);
+        return Ok(KeyOutcome::Stay);
     }
 
     if !matches!(
@@ -843,13 +964,21 @@ async fn handle_key(
     }
 
     match key.code {
-        KeyCode::Esc => return Ok(true),
+        KeyCode::Esc => return Ok(KeyOutcome::Exit),
         KeyCode::Enter => {
             if let Some(item) = state.selected_item().cloned() {
+                if backend.switch_needs_feedback(&item.name) {
+                    let host = switch_host(&item.name).or_else(|| Some("Mac".into()));
+                    return Ok(KeyOutcome::StartSwitch {
+                        waits_for_close: backend.switch_waits_for_close(&item.name),
+                        name: item.name,
+                        host,
+                    });
+                }
                 plugin_manager
                     .switch_to_session(&item.name, context)
                     .await?;
-                return Ok(true);
+                return Ok(KeyOutcome::Exit);
             }
         }
         KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -912,7 +1041,7 @@ async fn handle_key(
         }
         _ => {}
     }
-    Ok(false)
+    Ok(KeyOutcome::Stay)
 }
 
 async fn handle_prompt_key(
