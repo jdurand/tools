@@ -8,9 +8,11 @@ use crate::config::Config;
 use crate::core::command::command_exists;
 use crate::core::rex_handoff::resolve_rex_binary;
 use crate::setup::{
-    append_include_if_missing, default_rex_config_path, default_tmux_config_path, helper_dir,
-    render_rex_lua, render_tmux_conf, rex_include_block, tmux_include_block, DEFAULT_REX_KEY,
-    DEFAULT_TMUX_KEY, REX_MARKER, TMUX_MARKER,
+    default_rex_config_path, default_tmux_config_path, extract_managed_rex_key,
+    extract_managed_tmux_key, helper_dir, render_rex_lua, render_tmux_conf, rex_include_block,
+    rex_rc_has_active_include, rex_rc_mentions_mux, tmux_include_block, tmux_rc_includes_helper,
+    tmux_rc_mentions_mux, unbind_previous_tmux_key, upsert_managed_rex_include,
+    upsert_managed_tmux_include, UpsertOutcome, DEFAULT_REX_KEY, DEFAULT_TMUX_KEY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +155,13 @@ fn parse_doctor_args(args: &[String]) -> Result<DoctorCommand, String> {
         i += 1;
     }
 
+    if target == Target::Auto && config_path.is_some() {
+        return Err(
+            "--config requires an explicit target (`mux doctor rex` or `mux doctor tmux`)"
+                .to_string(),
+        );
+    }
+
     Ok(DoctorCommand::Doctor(DoctorOptions {
         target,
         config_path,
@@ -206,6 +215,13 @@ fn parse_repair_args(args: &[String]) -> Result<DoctorCommand, String> {
         i += 1;
     }
 
+    if target == Target::Auto && (config_path.is_some() || key.is_some() || key_none) {
+        return Err(
+            "--config and --keybind require an explicit target (`mux repair rex` or `mux repair tmux`)"
+                .to_string(),
+        );
+    }
+
     Ok(DoctorCommand::Repair(RepairOptions {
         target,
         key,
@@ -232,12 +248,7 @@ pub fn run_command(command: DoctorCommand) -> Result<i32> {
     }
 }
 
-fn targets_to_check(
-    requested: Target,
-    rex_bin: Option<&str>,
-    tmux_bin: Option<&str>,
-    config_path: Option<&Path>,
-) -> (bool, bool) {
+fn targets_to_check(requested: Target) -> (bool, bool) {
     match requested {
         Target::Rex => (true, false),
         Target::Tmux => (false, true),
@@ -246,35 +257,30 @@ fn targets_to_check(
             let rex_helper_exists = helper
                 .as_ref()
                 .is_some_and(|dir| dir.join("rex.lua").exists());
-            let rex_rc_exists = config_path
-                .map(Path::to_path_buf)
-                .or_else(|| default_rex_config_path().ok())
-                .is_some_and(|path| path.exists());
-            let rex_available = rex_executable_available(rex_bin);
-            let check_rex = rex_helper_exists || rex_rc_exists || rex_available;
+            let rex_rc_configured = default_rex_config_path()
+                .ok()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .is_some_and(|text| rex_rc_mentions_mux(&text));
+            let check_rex = rex_helper_exists || rex_rc_configured;
 
             let tmux_helper_exists = helper
                 .as_ref()
                 .is_some_and(|dir| dir.join("tmux.conf").exists());
-            let tmux_rc_exists = default_tmux_config_path()
+            let tmux_rc_configured = default_tmux_config_path()
                 .ok()
-                .is_some_and(|path| path.exists());
-            let tmux_available = tmux_bin
-                .map(|bin| Path::new(bin).exists() || command_exists(bin))
-                .unwrap_or_else(|| command_exists("tmux"));
-            let check_tmux = tmux_helper_exists || tmux_rc_exists || tmux_available;
+                .is_some_and(|path| tmux_rc_mentions_mux(&path));
+            let check_tmux = tmux_helper_exists || tmux_rc_configured;
 
             (check_rex, check_tmux)
         }
     }
 }
 
-fn rex_executable_available(override_bin: Option<&str>) -> bool {
-    let bin = resolve_rex_binary(override_bin);
+fn binary_exists(bin: &str) -> bool {
     if bin.contains('/') {
-        Path::new(&bin).exists()
+        Path::new(bin).exists()
     } else {
-        command_exists(&bin)
+        command_exists(bin)
     }
 }
 
@@ -282,6 +288,8 @@ fn check_common() -> Vec<Check> {
     let mut checks = Vec::new();
     match Config::get_config_path() {
         Ok(primary) => {
+            let platform =
+                dirs::config_dir().map(|dir| dir.join("tmux-session-manager/config.json"));
             if primary.exists() {
                 match fs::read_to_string(&primary)
                     .map_err(anyhow::Error::from)
@@ -294,9 +302,7 @@ fn check_common() -> Vec<Check> {
                         false,
                     )),
                 }
-                if let Some(platform) =
-                    dirs::config_dir().map(|dir| dir.join("tmux-session-manager/config.json"))
-                {
+                if let Some(platform) = platform {
                     if platform != primary && platform.exists() {
                         checks.push(Check::warn(
                             format!("duplicate legacy config exists: {}", platform.display()),
@@ -304,6 +310,23 @@ fn check_common() -> Vec<Check> {
                             false,
                         ));
                     }
+                }
+            } else if let Some(legacy) =
+                platform.filter(|path| path != &primary && path.exists())
+            {
+                match fs::read_to_string(&legacy)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|raw| serde_json::from_str::<Config>(&raw).map_err(Into::into))
+                {
+                    Ok(_) => checks.push(Check::ok(format!(
+                        "legacy config valid: {}",
+                        legacy.display()
+                    ))),
+                    Err(err) => checks.push(Check::err(
+                        format!("invalid legacy config JSON: {}", legacy.display()),
+                        err.to_string(),
+                        false,
+                    )),
                 }
             } else {
                 checks.push(Check::ok(format!(
@@ -368,7 +391,7 @@ fn rex_helper_issues(helper_path: &Path) -> Vec<Check> {
         ));
     }
     if let Some(configured) = extract_configured_lua_bin(&text) {
-        if !Path::new(configured).exists() {
+        if !binary_exists(configured) {
             checks.push(Check::err(
                 format!("Rex helper references missing binary: {configured}"),
                 "run `mux repair rex` to refresh the binary path",
@@ -415,7 +438,7 @@ fn check_rex(opts: &DoctorOptions) -> Vec<Check> {
     match &rc_path {
         Some(path) if path.exists() => match fs::read_to_string(path) {
             Ok(text) => {
-                if text.contains(REX_MARKER) || text.contains("tmux-session-manager/rex.lua") {
+                if rex_rc_has_active_include(&text) {
                     rc_includes_helper = true;
                     checks.push(Check::ok(format!(
                         "Rex init.lua includes mux helper: {}",
@@ -480,12 +503,12 @@ fn check_rex(opts: &DoctorOptions) -> Vec<Check> {
         // Only verify live loaded actions when checking the active Rex config
         // (not a custom --config override file).
         if opts.config_path.is_none() && rc_includes_helper {
-            if let Ok(out) = Command::new(&rex_bin)
+            match Command::new(&rex_bin)
                 .env_remove("REX_SERVER")
                 .args(["actions", "--json"])
                 .output()
             {
-                if out.status.success() {
+                Ok(out) if out.status.success() => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     if stdout.contains("\"mux_session_manager\"") {
                         checks.push(Check::ok(
@@ -499,6 +522,27 @@ fn check_rex(opts: &DoctorOptions) -> Vec<Check> {
                         ));
                     }
                 }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let detail = if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("exited with status {}", out.status)
+                    };
+                    checks.push(Check::warn(
+                        "could not verify live Rex actions via `rex actions --json`",
+                        detail,
+                        false,
+                    ));
+                }
+                Err(err) => checks.push(Check::warn(
+                    "could not run `rex actions --json`",
+                    err.to_string(),
+                    false,
+                )),
             }
         }
     }
@@ -536,56 +580,11 @@ fn extract_tmux_floating_mode(helper_path: &Path) -> Option<bool> {
     None
 }
 
-fn expand_home_vars(path: &str) -> PathBuf {
-    if let Some(home) = dirs::home_dir() {
-        for prefix in ["~/", "$HOME/", "${HOME}/"] {
-            if let Some(rest) = path.strip_prefix(prefix) {
-                return home.join(rest);
-            }
-        }
-    }
-    PathBuf::from(path)
-}
-
-fn tmux_rc_includes_helper(rc_path: &Path) -> Result<bool> {
-    let text = fs::read_to_string(rc_path)?;
-    if text.contains(TMUX_MARKER) || text.contains("tmux-session-manager/tmux.conf") {
-        return Ok(true);
-    }
-    // Check one level of `source-file` / `source` includes for modular configs.
-    let rc_dir = rc_path.parent().unwrap_or_else(|| Path::new("."));
-    for line in text.lines() {
+fn tmux_helper_has_active_toggle(text: &str) -> bool {
+    text.lines().any(|line| {
         let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let Some(cmd) = parts.next() else {
-            continue;
-        };
-        if !matches!(cmd, "source-file" | "source") {
-            continue;
-        }
-        let Some(raw_target) = parts.find(|part| !part.starts_with('-')) else {
-            continue;
-        };
-        let cleaned = raw_target.trim_matches(|ch| ch == '"' || ch == '\'');
-        let resolved = if cleaned.starts_with("~/")
-            || cleaned.starts_with("$HOME/")
-            || cleaned.starts_with("${HOME}/")
-            || cleaned.starts_with('/')
-        {
-            expand_home_vars(cleaned)
-        } else {
-            rc_dir.join(cleaned)
-        };
-        if let Ok(nested) = fs::read_to_string(&resolved) {
-            if nested.contains(TMUX_MARKER) || nested.contains("tmux-session-manager/tmux.conf") {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+        !trimmed.starts_with('#') && trimmed.contains("@mux-toggle") && trimmed.contains(" toggle")
+    })
 }
 
 fn tmux_supports_floating_pane(tmux_bin: &str) -> Option<bool> {
@@ -621,7 +620,7 @@ fn check_tmux(opts: &DoctorOptions) -> Vec<Check> {
     match &helper_path {
         Ok(path) if path.exists() => match fs::read_to_string(path) {
             Ok(text) => {
-                if text.contains("@mux-toggle") && text.contains(" toggle") {
+                if tmux_helper_has_active_toggle(&text) {
                     checks.push(Check::ok(format!(
                         "tmux helper valid: {}",
                         path.display()
@@ -634,7 +633,7 @@ fn check_tmux(opts: &DoctorOptions) -> Vec<Check> {
                     ));
                 }
                 if let Some(bin) = extract_tmux_toggle_bin(&text) {
-                    if bin.contains('/') && !Path::new(bin).exists() {
+                    if !binary_exists(bin) {
                         checks.push(Check::err(
                             format!("tmux helper references missing binary: {bin}"),
                             "run `mux repair tmux` to refresh the binary path",
@@ -740,12 +739,7 @@ fn print_section(title: &str, checks: &[Check]) -> (usize, usize, usize) {
 }
 
 fn run_doctor(opts: &DoctorOptions) -> i32 {
-    let (check_rex_flag, check_tmux_flag) = targets_to_check(
-        opts.target,
-        opts.rex_bin.as_deref(),
-        opts.tmux_bin.as_deref(),
-        opts.config_path.as_deref(),
-    );
+    let (check_rex_flag, check_tmux_flag) = targets_to_check(opts.target);
     let mut total_errors = 0;
     let mut total_warnings = 0;
     let mut total_repairable = 0;
@@ -768,8 +762,8 @@ fn run_doctor(opts: &DoctorOptions) -> i32 {
         total_repairable += r;
     }
     if !check_rex_flag && !check_tmux_flag {
-        println!("No Rex or tmux installation detected. Run `mux setup rex` or `mux setup tmux`.");
-        return 0;
+        println!("No Rex or tmux mux setup detected. Run `mux setup rex` or `mux setup tmux`.");
+        return if total_errors > 0 { 1 } else { 0 };
     }
 
     if total_errors == 0 && total_warnings == 0 {
@@ -797,23 +791,20 @@ fn run_repair(opts: &RepairOptions) -> Result<i32> {
         rex_bin: opts.rex_bin.clone(),
         tmux_bin: opts.tmux_bin.clone(),
     };
-    let (do_rex, do_tmux) = targets_to_check(
-        opts.target,
-        opts.rex_bin.as_deref(),
-        opts.tmux_bin.as_deref(),
-        opts.config_path.as_deref(),
-    );
+    let (do_rex, do_tmux) = targets_to_check(opts.target);
 
     if !do_rex && !do_tmux {
-        println!("No Rex or tmux installation detected. Run `mux setup rex` or `mux setup tmux`.");
-        return Ok(0);
+        return Ok(run_doctor(&doctor_opts));
     }
 
     let mut actions_taken = 0usize;
 
     if do_rex {
         let before = check_rex(&doctor_opts);
-        let needs_repair = before.iter().any(|check| check.repairable);
+        let needs_repair = before.iter().any(|check| check.repairable)
+            || opts.mux_bin.is_some()
+            || opts.key.is_some()
+            || opts.key_none;
         if needs_repair {
             actions_taken += repair_rex(opts)?;
         }
@@ -823,7 +814,9 @@ fn run_repair(opts: &RepairOptions) -> Result<i32> {
         let before = check_tmux(&doctor_opts);
         let needs_repair = before.iter().any(|check| check.repairable)
             || opts.floating_pane.is_some()
-            || opts.key.is_some();
+            || opts.mux_bin.is_some()
+            || opts.key.is_some()
+            || opts.key_none;
         if needs_repair {
             actions_taken += repair_tmux(opts)?;
         }
@@ -869,31 +862,41 @@ fn repair_rex(opts: &RepairOptions) -> Result<usize> {
             Some(path) => path.clone(),
             None => default_rex_config_path()?,
         };
-        let key = if opts.key_none {
+        let existing_text = fs::read_to_string(&rc_path).ok();
+        let existing_managed_key = existing_text
+            .as_deref()
+            .and_then(extract_managed_rex_key);
+        let key_owned: Option<String> = if opts.key_none {
             None
+        } else if let Some(explicit) = &opts.key {
+            Some(explicit.clone())
+        } else if let Some(ref existing_key) = existing_managed_key {
+            existing_key.clone()
         } else {
-            Some(opts.key.as_deref().unwrap_or(DEFAULT_REX_KEY))
+            Some(DEFAULT_REX_KEY.to_string())
         };
-        let already_included = rc_path.exists()
-            && fs::read_to_string(&rc_path)
-                .ok()
-                .is_some_and(|text| {
-                    text.contains(REX_MARKER) || text.contains("tmux-session-manager/rex.lua")
-                });
-        if !already_included {
+        let block = rex_include_block(&helper_path, key_owned.as_deref());
+        let needs_rc_update = existing_text.as_deref().is_none_or(|text| {
+            !rex_rc_has_active_include(text)
+                || (existing_managed_key.is_some() && !text.contains(block.trim_end()))
+        });
+        if needs_rc_update {
             if opts.dry_run {
-                println!("Would add mux include to Rex config: {}", rc_path.display());
+                println!("Would update mux include in Rex config: {}", rc_path.display());
+                actions += 1;
             } else {
-                let block = rex_include_block(&helper_path, key);
-                append_include_if_missing(
-                    &rc_path,
-                    REX_MARKER,
-                    "tmux-session-manager/rex.lua",
-                    &block,
-                )?;
-                println!("Added mux include to Rex config: {}", rc_path.display());
+                match upsert_managed_rex_include(&rc_path, &block)? {
+                    UpsertOutcome::Added => {
+                        println!("Added mux include to Rex config: {}", rc_path.display());
+                        actions += 1;
+                    }
+                    UpsertOutcome::Updated { .. } => {
+                        println!("Updated managed mux block in Rex config: {}", rc_path.display());
+                        actions += 1;
+                    }
+                    UpsertOutcome::Unchanged | UpsertOutcome::AlreadyCustom => {}
+                }
             }
-            actions += 1;
         }
     }
 
@@ -952,28 +955,49 @@ fn repair_tmux(opts: &RepairOptions) -> Result<usize> {
         Some(path) => path.clone(),
         None => default_tmux_config_path()?,
     };
+    let mut previous_block = None;
+    let mut effective_key: Option<String> = None;
     if !opts.module_only {
-        let already_included = rc_path.exists()
-            && tmux_rc_includes_helper(&rc_path).unwrap_or(false);
-        if !already_included {
-            let key = if opts.key_none {
-                None
-            } else {
-                Some(opts.key.as_deref().unwrap_or(DEFAULT_TMUX_KEY))
-            };
+        let existing_text = fs::read_to_string(&rc_path).ok();
+        let existing_managed_key = existing_text
+            .as_deref()
+            .and_then(extract_managed_tmux_key);
+        let key_owned: Option<String> = if opts.key_none {
+            None
+        } else if let Some(explicit) = &opts.key {
+            Some(explicit.clone())
+        } else if let Some(ref existing_key) = existing_managed_key {
+            existing_key.clone()
+        } else {
+            Some(DEFAULT_TMUX_KEY.to_string())
+        };
+        effective_key = key_owned.clone();
+        let block = tmux_include_block(&helper_path, key_owned.as_deref());
+        let already_included = rc_path.exists() && tmux_rc_includes_helper(&rc_path).unwrap_or(false);
+        let managed_differs = existing_text
+            .as_deref()
+            .is_some_and(|text| existing_managed_key.is_some() && !text.contains(block.trim_end()));
+        if !already_included || managed_differs {
             if opts.dry_run {
-                println!("Would add source-file to tmux config: {}", rc_path.display());
+                println!("Would update mux include in tmux config: {}", rc_path.display());
+                actions += 1;
             } else {
-                let block = tmux_include_block(&helper_path, key);
-                append_include_if_missing(
-                    &rc_path,
-                    TMUX_MARKER,
-                    "tmux-session-manager/tmux.conf",
-                    &block,
-                )?;
-                println!("Added source-file to tmux config: {}", rc_path.display());
+                match upsert_managed_tmux_include(&rc_path, &block)? {
+                    UpsertOutcome::Added => {
+                        println!("Added source-file to tmux config: {}", rc_path.display());
+                        actions += 1;
+                    }
+                    UpsertOutcome::Updated { previous_block: prev } => {
+                        previous_block = Some(prev);
+                        println!(
+                            "Updated managed mux block in tmux config: {}",
+                            rc_path.display()
+                        );
+                        actions += 1;
+                    }
+                    UpsertOutcome::Unchanged | UpsertOutcome::AlreadyCustom => {}
+                }
             }
-            actions += 1;
         }
     }
 
@@ -986,10 +1010,15 @@ fn repair_tmux(opts: &RepairOptions) -> Result<usize> {
         if opts.dry_run {
             println!("Would run `{tmux_bin} source-file {}`", target.display());
             actions += 1;
-        } else if let Ok(status) = Command::new(tmux_bin).arg("source-file").arg(target).status() {
-            if status.success() {
-                println!("Reloaded tmux configuration.");
-                actions += 1;
+        } else {
+            if let Some(prev) = previous_block.as_deref() {
+                unbind_previous_tmux_key(tmux_bin, prev, effective_key.as_deref());
+            }
+            if let Ok(status) = Command::new(tmux_bin).arg("source-file").arg(target).status() {
+                if status.success() {
+                    println!("Reloaded tmux configuration.");
+                    actions += 1;
+                }
             }
         }
     }

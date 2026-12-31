@@ -339,13 +339,20 @@ if sys.argv[1:3] == ["display-message", "-p"]:
         "{float_log}"
     );
 
-    // 4. Scratch session -> detaches client and opens mux.
-    let scratch_log = run("%5\tfish\tscratch-terminal\t/tmp/repo", &[]);
+    // 4. Scratch session -> detaches client and re-invokes `mux toggle` preserving mode.
+    let scratch_log = run("%5\tfish\tscratch-terminal\t/tmp/repo", &["--floating-pane"]);
     assert!(scratch_log.contains("detach-client"), "{scratch_log}");
     assert!(
-        scratch_log.contains("run-shell -b '/usr/local/bin/mux-session-manager'"),
+        scratch_log.contains("run-shell -b '/usr/local/bin/mux-session-manager' toggle --floating-pane"),
         "{scratch_log}"
     );
+
+    // 5. Outer-quoted `pane_start_command` (tmux format) is still recognized as mux pane.
+    let quoted_kill = run(
+        "%11\t\"'/usr/local/bin/mux' --no-popup\"\twork\t/tmp/repo",
+        &[],
+    );
+    assert!(quoted_kill.contains("kill-pane -t %11"), "{quoted_kill}");
 }
 
 #[test]
@@ -539,4 +546,226 @@ elif sys.argv[1:3] == ["list-commands", "new-pane"]:
     assert!(!helper_after.contains("--floating-pane"), "{helper_after}");
     let rc_after = fs::read_to_string(home.join(".tmux.conf")).unwrap();
     assert!(!rc_after.contains("# mux-session-manager"), "{rc_after}");
+}
+
+#[test]
+fn setup_updates_managed_keybind_in_place_and_quotes_special_tmux_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let xdg = home.join(".config");
+    let rex_init = xdg.join("rex/init.lua");
+    fs::create_dir_all(rex_init.parent().unwrap()).unwrap();
+    fs::write(&rex_init, "-- top\n").unwrap();
+
+    // First Rex setup with ctrl+a>s, then update to cmd+k, then none.
+    for (key, expected_present, expected_absent) in [
+        ("ctrl+a>s", ".bind(\"ctrl+a>s\")", ".bind(\"cmd+k\")"),
+        ("cmd+k", ".bind(\"cmd+k\")", ".bind(\"ctrl+a>s\")"),
+        ("none", "dofile(", ".bind("),
+    ] {
+        let out = Command::new(mux_bin())
+            .args(["setup", "rex", "--keybind", key, "--no-reload"])
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = fs::read_to_string(&rex_init).unwrap();
+        assert!(text.contains("-- top"), "{text}");
+        assert_eq!(text.matches("-- mux-session-manager").count(), 1, "{text}");
+        assert!(text.contains(expected_present), "{text}");
+        assert!(!text.contains(expected_absent), "{text}");
+    }
+
+    // Tmux setup with `;` quotes the key and updates/removes on `--keybind none`.
+    let tmux_rc = home.join(".tmux.conf");
+    fs::write(&tmux_rc, "# user tmux config\n").unwrap();
+    let out = Command::new(mux_bin())
+        .args(["setup", "tmux", "--keybind", ";", "--no-reload"])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let rc_semi = fs::read_to_string(&tmux_rc).unwrap();
+    assert!(
+        rc_semi.contains("bind-key ';' run-shell -b \"#{@mux-toggle}\""),
+        "{rc_semi}"
+    );
+
+    let out_none = Command::new(mux_bin())
+        .args(["setup", "tmux", "--keybind", "none", "--no-reload"])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(out_none.status.success());
+    let rc_none = fs::read_to_string(&tmux_rc).unwrap();
+    assert!(rc_none.contains("# user tmux config"), "{rc_none}");
+    assert!(rc_none.contains("source-file -q"), "{rc_none}");
+    assert!(!rc_none.contains("bind-key "), "{rc_none}");
+}
+
+#[test]
+fn doctor_and_repair_enforce_target_flags_and_skip_unconfigured_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let xdg = home.join(".config");
+
+    // Target-specific flags require explicit `rex` or `tmux`.
+    for args in [
+        &["doctor", "--config", "/tmp/foo"][..],
+        &["repair", "--config", "/tmp/foo"][..],
+        &["repair", "--keybind", "s"][..],
+        &["repair", "--keybind", "none"][..],
+    ] {
+        let out = Command::new(mux_bin())
+            .args(args)
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for {args:?}");
+    }
+
+    // With invalid config.json and no configured backends, both doctor and repair exit non-zero.
+    let cfg = xdg.join("tmux-session-manager/config.json");
+    fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    fs::write(&cfg, "{invalid json").unwrap();
+    for cmd in ["doctor", "repair"] {
+        let out = Command::new(mux_bin())
+            .arg(cmd)
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected {cmd} to fail on invalid config.json:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Valid config + unconfigured tmux RC -> auto repair must NOT modify ~/.tmux.conf.
+    fs::remove_file(&cfg).unwrap();
+    let tmux_rc = home.join(".tmux.conf");
+    fs::write(&tmux_rc, "# untouched user tmux\n").unwrap();
+    let out = Command::new(mux_bin())
+        .args(["repair", "--no-reload"])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        fs::read_to_string(&tmux_rc).unwrap(),
+        "# untouched user tmux\n"
+    );
+    assert!(!xdg.join("tmux-session-manager/tmux.conf").exists());
+}
+
+#[test]
+fn doctor_detects_commented_includes_and_quoted_modular_paths_and_repair_refreshes_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let xdg = home.join(".config");
+
+    // Quoted modular tmux path with spaces.
+    let spaced_dir = home.join("config files");
+    fs::create_dir_all(&spaced_dir).unwrap();
+    fs::write(
+        spaced_dir.join("keymaps.conf"),
+        "source-file -q \"~/.config/tmux-session-manager/tmux.conf\"\n",
+    )
+    .unwrap();
+    fs::write(
+        home.join(".tmux.conf"),
+        "source-file \"$HOME/config files/keymaps.conf\"\n",
+    )
+    .unwrap();
+
+    let fake_tmux = dir.path().join("tmux");
+    fs::write(&fake_tmux, "#!/bin/sh\necho 'tmux 3.4'\n").unwrap();
+    fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let helper = xdg.join("tmux-session-manager/tmux.conf");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    // Commented-out @mux-toggle must fail validation.
+    fs::write(
+        &helper,
+        format!(
+            "# set -gq @mux-toggle \"'{}' toggle\"\n",
+            mux_bin().display()
+        ),
+    )
+    .unwrap();
+
+    let doc = Command::new(mux_bin())
+        .args([
+            "doctor",
+            "tmux",
+            "--tmux-bin",
+            &fake_tmux.display().to_string(),
+        ])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(!doc.status.success());
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(doc_out.contains("outdated or corrupted"), "{doc_out}");
+    assert!(
+        doc_out.contains("tmux config sources mux helper"),
+        "quoted path with spaces was not resolved:\n{doc_out}"
+    );
+
+    // Repair fixes helper, then a second `repair --bin` updates even a healthy helper.
+    let rep1 = Command::new(mux_bin())
+        .args([
+            "repair",
+            "tmux",
+            "--no-reload",
+            "--bin",
+            &mux_bin().display().to_string(),
+            "--tmux-bin",
+            &fake_tmux.display().to_string(),
+        ])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(rep1.status.success());
+
+    let custom_bin = dir.path().join("custom-mux");
+    fs::write(&custom_bin, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&custom_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let rep2 = Command::new(mux_bin())
+        .args([
+            "repair",
+            "tmux",
+            "--no-reload",
+            "--bin",
+            &custom_bin.display().to_string(),
+            "--tmux-bin",
+            &fake_tmux.display().to_string(),
+        ])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(rep2.status.success());
+    let helper_text = fs::read_to_string(&helper).unwrap();
+    assert!(
+        helper_text.contains(&custom_bin.display().to_string()),
+        "expected --bin to update healthy helper:\n{helper_text}"
+    );
 }

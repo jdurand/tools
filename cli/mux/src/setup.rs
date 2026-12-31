@@ -289,6 +289,244 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+pub(crate) fn tmux_quote_arg(value: &str) -> String {
+    if !value.is_empty()
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '-' | '_' | '+' | '.' | '/' | ':' | '@' | '^')
+        })
+    {
+        return value.to_string();
+    }
+    if !value.contains('\'') {
+        format!("'{value}'")
+    } else {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$");
+        format!("\"{escaped}\"")
+    }
+}
+
+/// Tokenize a tmux config or shell-like command line, handling single quotes,
+/// double quotes, backslash escapes, and unquoted `#` comments.
+pub(crate) fn tokenize_tmux_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut chars = line.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push('\\');
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                _ => current.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '#' if !has_token => break,
+            c if c.is_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                has_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            _ => {
+                has_token = true;
+                current.push(ch);
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn expand_home_vars(path: &str) -> PathBuf {
+    if let Some(home) = dirs::home_dir() {
+        for prefix in ["~/", "$HOME/", "${HOME}/"] {
+            if let Some(rest) = path.strip_prefix(prefix) {
+                return home.join(rest);
+            }
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn strip_lua_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+pub(crate) fn rex_rc_has_active_include(text: &str) -> bool {
+    let active: String = text
+        .lines()
+        .map(strip_lua_line_comment)
+        .collect::<Vec<_>>()
+        .join("\n");
+    active.contains("tmux-session-manager/rex.lua")
+        && (active.contains("dofile") || active.contains("loadfile") || active.contains("require"))
+}
+
+pub(crate) fn rex_rc_mentions_mux(text: &str) -> bool {
+    text.contains(REX_MARKER)
+        || text.contains("tmux-session-manager/rex.lua")
+        || text.contains("rex.exec.session")
+}
+
+fn tmux_source_target(line: &str) -> Option<String> {
+    let tokens = tokenize_tmux_line(line);
+    let cmd = tokens.first()?.as_str();
+    if !matches!(cmd, "source-file" | "source") {
+        return None;
+    }
+    tokens
+        .iter()
+        .skip(1)
+        .find(|part| !part.starts_with('-'))
+        .cloned()
+}
+
+pub(crate) fn tmux_rc_has_active_include_line(line: &str) -> bool {
+    tmux_source_target(line)
+        .is_some_and(|target| target.contains("tmux-session-manager/tmux.conf"))
+}
+
+pub(crate) fn tmux_rc_includes_helper(rc_path: &Path) -> Result<bool> {
+    let text = fs::read_to_string(rc_path)?;
+    if text.lines().any(tmux_rc_has_active_include_line) {
+        return Ok(true);
+    }
+    // Check one level of `source-file` / `source` includes for modular configs.
+    let rc_dir = rc_path.parent().unwrap_or_else(|| Path::new("."));
+    for line in text.lines() {
+        let Some(target) = tmux_source_target(line) else {
+            continue;
+        };
+        let resolved = if target.starts_with("~/")
+            || target.starts_with("$HOME/")
+            || target.starts_with("${HOME}/")
+            || target.starts_with('/')
+        {
+            expand_home_vars(&target)
+        } else {
+            rc_dir.join(&target)
+        };
+        if let Ok(nested) = fs::read_to_string(&resolved) {
+            if nested.lines().any(tmux_rc_has_active_include_line) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn tmux_rc_mentions_mux(rc_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(rc_path) else {
+        return false;
+    };
+    if text.contains(TMUX_MARKER)
+        || text.contains("tmux-session-manager/tmux.conf")
+        || text.contains("@mux-toggle")
+    {
+        return true;
+    }
+    let rc_dir = rc_path.parent().unwrap_or_else(|| Path::new("."));
+    for line in text.lines() {
+        let Some(target) = tmux_source_target(line) else {
+            continue;
+        };
+        let resolved = if target.starts_with("~/")
+            || target.starts_with("$HOME/")
+            || target.starts_with("${HOME}/")
+            || target.starts_with('/')
+        {
+            expand_home_vars(&target)
+        } else {
+            rc_dir.join(&target)
+        };
+        if let Ok(nested) = fs::read_to_string(&resolved) {
+            if nested.contains(TMUX_MARKER)
+                || nested.contains("tmux-session-manager/tmux.conf")
+                || nested.contains("@mux-toggle")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn render_rex_lua(mux_bin_override: Option<&str>) -> String {
     let configured_bin = preferred_mux_bin(mux_bin_override);
     let override_line = match configured_bin {
@@ -440,7 +678,7 @@ function M.toggle(ctx)
 
   local options = {{
     cwd = active_directory(ctx, view),
-    command = {{ "mux-session-manager", "--no-popup" }},
+    command = {{ ctx.server == nil and mux_binary() or "mux-session-manager", "--no-popup" }},
   }}
   local remote_snapshot = false
   if ctx.server == nil then
@@ -523,32 +761,110 @@ pub(crate) fn tmux_include_block(helper_path: &Path, key: Option<&str>) -> Strin
     );
     if let Some(binding) = key {
         block.push_str(&format!(
-            "bind-key {binding} run-shell -b \"#{{@mux-toggle}}\"\n"
+            "bind-key {} run-shell -b \"#{{@mux-toggle}}\"\n",
+            tmux_quote_arg(binding)
         ));
     }
     block
 }
 
-pub(crate) fn append_include_if_missing(
-    rc_path: &Path,
-    marker: &str,
-    helper_needle: &str,
-    block: &str,
-) -> Result<bool> {
-    let existing = if rc_path.exists() {
-        fs::read_to_string(rc_path)
-            .with_context(|| format!("failed to read {}", rc_path.display()))?
-    } else {
-        String::new()
-    };
-    if existing.contains(marker) || existing.contains(helper_needle) {
-        return Ok(false);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpsertOutcome {
+    Added,
+    Updated { previous_block: String },
+    Unchanged,
+    AlreadyCustom,
+}
+
+fn managed_rex_block_range(lines: &[&str]) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|line| line.trim() == REX_MARKER)?;
+    let mut end = start + 1;
+    if let Some(next) = lines.get(end) {
+        if next.contains("tmux-session-manager/rex.lua") {
+            end += 1;
+        }
     }
-    if let Some(parent) = rc_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    Some((start, end))
+}
+
+fn managed_tmux_block_range(lines: &[&str]) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|line| line.trim() == TMUX_MARKER)?;
+    let mut end = start + 1;
+    while let Some(next) = lines.get(end) {
+        if next.contains("tmux-session-manager/tmux.conf")
+            || next.contains("@mux-toggle")
+            || (next.contains("bind-key") && next.contains("mux-session-manager"))
+        {
+            end += 1;
+        } else {
+            break;
+        }
     }
-    let mut updated = existing;
+    Some((start, end))
+}
+
+pub(crate) fn extract_managed_rex_key(text: &str) -> Option<Option<String>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (start, end) = managed_rex_block_range(&lines)?;
+    let mut found_active = false;
+    for line in &lines[start + 1..end] {
+        let active = strip_lua_line_comment(line);
+        if let Some(idx) = active.find(".bind(\"") {
+            let after = &active[idx + 7..];
+            if let Some(close) = after.find('"') {
+                return Some(Some(
+                    after[..close].replace("\\\"", "\"").replace("\\\\", "\\"),
+                ));
+            }
+        }
+        if active.contains("tmux-session-manager/rex.lua") {
+            found_active = true;
+        }
+    }
+    found_active.then_some(None)
+}
+
+pub(crate) fn extract_managed_tmux_key(block: &str) -> Option<Option<String>> {
+    let lines: Vec<&str> = block.lines().collect();
+    let range = managed_tmux_block_range(&lines).unwrap_or((0, lines.len()));
+    let mut found_source = false;
+    for line in &lines[range.0..range.1] {
+        if tmux_rc_has_active_include_line(line) {
+            found_source = true;
+        }
+        let tokens = tokenize_tmux_line(line);
+        if matches!(tokens.first().map(String::as_str), Some("bind-key" | "bind")) {
+            let mut i = 1;
+            while i < tokens.len() {
+                let tok = tokens[i].as_str();
+                if tok == "-T" || tok == "-N" {
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                return Some(Some(tokens[i].clone()));
+            }
+        }
+    }
+    found_source.then_some(None)
+}
+
+fn replace_block_lines(lines: &[&str], start: usize, end: usize, block: &str) -> String {
+    let block_lines: Vec<&str> = block.trim_end_matches('\n').lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len() + block_lines.len());
+    out.extend_from_slice(&lines[..start]);
+    out.extend_from_slice(&block_lines);
+    out.extend_from_slice(&lines[end..]);
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
+}
+
+fn append_block_text(existing: &str, block: &str) -> String {
+    let mut updated = existing.to_string();
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
@@ -556,8 +872,97 @@ pub(crate) fn append_include_if_missing(
         updated.push('\n');
     }
     updated.push_str(block);
+    updated
+}
+
+pub(crate) fn upsert_managed_rex_include(rc_path: &Path, block: &str) -> Result<UpsertOutcome> {
+    let existing = if rc_path.exists() {
+        fs::read_to_string(rc_path)
+            .with_context(|| format!("failed to read {}", rc_path.display()))?
+    } else {
+        String::new()
+    };
+    let lines: Vec<&str> = existing.lines().collect();
+    if let Some((start, end)) = managed_rex_block_range(&lines) {
+        let previous_block = format!("{}\n", lines[start..end].join("\n"));
+        if previous_block == block {
+            return Ok(UpsertOutcome::Unchanged);
+        }
+        let updated = replace_block_lines(&lines, start, end, block);
+        fs::write(rc_path, updated)
+            .with_context(|| format!("failed to write {}", rc_path.display()))?;
+        return Ok(UpsertOutcome::Updated { previous_block });
+    }
+    if rex_rc_has_active_include(&existing) {
+        return Ok(UpsertOutcome::AlreadyCustom);
+    }
+    if let Some(parent) = rc_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let updated = append_block_text(&existing, block);
     fs::write(rc_path, updated).with_context(|| format!("failed to write {}", rc_path.display()))?;
-    Ok(true)
+    Ok(UpsertOutcome::Added)
+}
+
+pub(crate) fn upsert_managed_tmux_include(rc_path: &Path, block: &str) -> Result<UpsertOutcome> {
+    let existing = if rc_path.exists() {
+        fs::read_to_string(rc_path)
+            .with_context(|| format!("failed to read {}", rc_path.display()))?
+    } else {
+        String::new()
+    };
+    let lines: Vec<&str> = existing.lines().collect();
+    if let Some((start, end)) = managed_tmux_block_range(&lines) {
+        let previous_block = format!("{}\n", lines[start..end].join("\n"));
+        if previous_block == block {
+            return Ok(UpsertOutcome::Unchanged);
+        }
+        let updated = replace_block_lines(&lines, start, end, block);
+        fs::write(rc_path, updated)
+            .with_context(|| format!("failed to write {}", rc_path.display()))?;
+        return Ok(UpsertOutcome::Updated { previous_block });
+    }
+    if rc_path.exists() && tmux_rc_includes_helper(rc_path).unwrap_or(false) {
+        return Ok(UpsertOutcome::AlreadyCustom);
+    }
+    if let Some(parent) = rc_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let updated = append_block_text(&existing, block);
+    fs::write(rc_path, updated).with_context(|| format!("failed to write {}", rc_path.display()))?;
+    Ok(UpsertOutcome::Added)
+}
+
+pub(crate) fn unbind_previous_tmux_key(
+    tmux_bin: &str,
+    previous_block: &str,
+    new_key: Option<&str>,
+) {
+    let Some(Some(old_key)) = extract_managed_tmux_key(previous_block) else {
+        return;
+    };
+    if new_key == Some(old_key.as_str()) {
+        return;
+    }
+    // Only unbind if the live prefix binding still invokes mux.
+    let should_unbind = Command::new(tmux_bin)
+        .args(["list-keys", "-T", "prefix", &old_key])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.contains("@mux-toggle")
+                || stdout.contains("mux-session-manager")
+                || stdout.contains("tmux-session-manager")
+        });
+    if should_unbind {
+        let _ = Command::new(tmux_bin)
+            .args(["unbind-key", "-T", "prefix", &old_key])
+            .status();
+    }
 }
 
 fn run_rex_setup(opts: RexSetupOptions) -> Result<()> {
@@ -580,16 +985,14 @@ fn run_rex_setup(opts: RexSetupOptions) -> Result<()> {
             None => default_rex_config_path()?,
         };
         let block = rex_include_block(&helper_path, opts.key.as_deref());
-        let added = append_include_if_missing(
-            &rc_path,
-            REX_MARKER,
-            "tmux-session-manager/rex.lua",
-            &block,
-        )?;
-        if added {
-            println!("Updated Rex config: {}", rc_path.display());
-        } else {
-            println!("Rex config already includes mux: {}", rc_path.display());
+        match upsert_managed_rex_include(&rc_path, &block)? {
+            UpsertOutcome::Added => println!("Updated Rex config: {}", rc_path.display()),
+            UpsertOutcome::Updated { .. } => {
+                println!("Updated managed mux block in Rex config: {}", rc_path.display())
+            }
+            UpsertOutcome::Unchanged | UpsertOutcome::AlreadyCustom => {
+                println!("Rex config already includes mux: {}", rc_path.display())
+            }
         }
     }
 
@@ -625,22 +1028,25 @@ fn run_tmux_setup(opts: TmuxSetupOptions) -> Result<()> {
         Some(path) => path,
         None => default_tmux_config_path()?,
     };
+    let mut previous_block = None;
     if !opts.module_only {
         let block = tmux_include_block(&helper_path, opts.key.as_deref());
-        let added = append_include_if_missing(
-            &rc_path,
-            TMUX_MARKER,
-            "tmux-session-manager/tmux.conf",
-            &block,
-        )?;
-        if added {
-            println!("Updated tmux config: {}", rc_path.display());
-        } else {
-            println!("tmux config already includes mux: {}", rc_path.display());
+        match upsert_managed_tmux_include(&rc_path, &block)? {
+            UpsertOutcome::Added => println!("Updated tmux config: {}", rc_path.display()),
+            UpsertOutcome::Updated { previous_block: prev } => {
+                previous_block = Some(prev);
+                println!("Updated managed mux block in tmux config: {}", rc_path.display());
+            }
+            UpsertOutcome::Unchanged | UpsertOutcome::AlreadyCustom => {
+                println!("tmux config already includes mux: {}", rc_path.display())
+            }
         }
     }
 
     if opts.reload && std::env::var_os("TMUX").is_some() {
+        if let Some(prev) = previous_block.as_deref() {
+            unbind_previous_tmux_key("tmux", prev, opts.key.as_deref());
+        }
         let target = if opts.module_only {
             &helper_path
         } else {
@@ -655,17 +1061,32 @@ fn run_tmux_setup(opts: TmuxSetupOptions) -> Result<()> {
 }
 
 fn is_mux_pane_command(start_cmd: &str) -> bool {
-    let trimmed = start_cmd.trim();
+    let mut trimmed = start_cmd.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let has_no_popup = trimmed.split_whitespace().any(|tok| tok == "--no-popup");
-    let mentions_mux = trimmed.contains("mux-session-manager")
-        || trimmed.contains("tmux-session-manager")
-        || trimmed
-            .split_whitespace()
-            .next()
-            .is_some_and(|first| first == "mux" || first.ends_with("/mux"));
+    // tmux can wrap the entire `pane_start_command` in matching outer quotes.
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed = &trimmed[1..trimmed.len() - 1];
+    }
+    let tokens = tokenize_tmux_line(trimmed);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let has_no_popup = tokens.iter().any(|tok| tok == "--no-popup");
+    let exe_name = Path::new(first)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(first.as_str());
+    let mentions_mux = matches!(
+        exe_name,
+        "mux" | "mux-session-manager" | "tmux-session-manager"
+    ) || tokens
+        .iter()
+        .any(|tok| tok.contains("mux-session-manager") || tok.contains("tmux-session-manager"));
     has_no_popup && mentions_mux
 }
 
@@ -729,8 +1150,8 @@ async fn run_tmux_toggle(opts: ToggleOptions) -> Result<()> {
         config.ui_settings.popup_height.trim().to_string()
     };
 
-    let exe = match opts.mux_bin {
-        Some(path) => path,
+    let exe = match opts.mux_bin.as_deref() {
+        Some(path) => path.to_string(),
         None => std::env::current_exe()?
             .to_string_lossy()
             .into_owned(),
@@ -738,10 +1159,21 @@ async fn run_tmux_toggle(opts: ToggleOptions) -> Result<()> {
     let picker_cmd = format!("{} --no-popup", shell_quote(&exe));
 
     if is_floating_session(session_name) {
-        // Close a persistent floating session popup first, then open mux.
+        // Close a persistent floating session popup first, then re-invoke
+        // `mux toggle` in the parent client to preserve mode and dimensions.
         let _ = Command::new(tmux).arg("detach-client").status();
+        let mut relaunch = format!("{} toggle", shell_quote(&exe));
+        if opts.floating_pane {
+            relaunch.push_str(" --floating-pane");
+        }
+        if let Some(custom_tmux) = opts.tmux_bin.as_deref() {
+            relaunch.push_str(&format!(" --tmux-bin {}", shell_quote(custom_tmux)));
+        }
+        if let Some(custom_mux) = opts.mux_bin.as_deref() {
+            relaunch.push_str(&format!(" --bin {}", shell_quote(custom_mux)));
+        }
         let status = Command::new(tmux)
-            .args(["run-shell", "-b", &shell_quote(&exe)])
+            .args(["run-shell", "-b", &relaunch])
             .status()
             .with_context(|| format!("failed to open mux via {tmux}"))?;
         if !status.success() {
@@ -876,9 +1308,37 @@ mod tests {
         assert!(is_mux_pane_command("tmux-session-manager --no-popup"));
         assert!(is_mux_pane_command("mux-session-manager --no-popup"));
         assert!(is_mux_pane_command("'/Users/me/.local/bin/mux-session-manager' --no-popup"));
+        assert!(is_mux_pane_command("\"'/Users/me/.local/bin/mux' --no-popup\""));
+        assert!(is_mux_pane_command("\"'/Users/me/dir with spaces/mux-session-manager' --no-popup\""));
         assert!(is_mux_pane_command("mux --no-popup"));
         assert!(!is_mux_pane_command("lazygit"));
         assert!(!is_mux_pane_command("tmux-session-manager"));
+    }
+
+    #[test]
+    fn quotes_special_tmux_keys_and_tokenizes_paths() {
+        assert_eq!(tmux_quote_arg("s"), "s");
+        assert_eq!(tmux_quote_arg("C-s"), "C-s");
+        assert_eq!(tmux_quote_arg(";"), "';'");
+        assert_eq!(tmux_quote_arg("'"), "\"'\"");
+        assert_eq!(
+            tokenize_tmux_line("source-file -q \"$HOME/config files/keymaps.conf\" # comment"),
+            vec!["source-file", "-q", "$HOME/config files/keymaps.conf"]
+        );
+    }
+
+    #[test]
+    fn detects_active_rex_includes_and_ignores_comments() {
+        assert!(rex_rc_has_active_include(
+            "dofile(\"/Users/me/.config/tmux-session-manager/rex.lua\").bind(\"ctrl+a>s\")\n"
+        ));
+        assert!(rex_rc_has_active_include(
+            "local p = (os.getenv(\"HOME\") or \"\") .. \"/.config/tmux-session-manager/rex.lua\"\nlocal ok, m = pcall(dofile, p)\n"
+        ));
+        assert!(!rex_rc_has_active_include(
+            "-- mux-session-manager\n-- dofile(\"/Users/me/.config/tmux-session-manager/rex.lua\")\n"
+        ));
+        assert!(!rex_rc_has_active_include("-- mux-session-manager\n"));
     }
 
     #[test]
