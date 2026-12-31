@@ -98,7 +98,7 @@ pub fn help_text() -> &'static str {
     "\
 Usage:
   mux doctor [rex|tmux] [--config <path>]
-  mux repair [rex|tmux] [--key <key>|none] [--floating-pane|--display-popup]
+  mux repair [rex|tmux] [--keybind <key>|none] [--floating-pane|--display-popup]
                         [--module-only] [--dry-run] [--config <path>] [--no-reload]
 
 Commands:
@@ -108,7 +108,7 @@ Commands:
            includes, stale binary paths, and unloaded Rex configs, then re-verify.
 
 Options:
-  --key <key>|none    Override keybinding when adding a missing include
+  --keybind <key>|none   Override keybinding when adding a missing include (alias: --key)
   --floating-pane     Switch tmux helper to floating `new-pane`
   --display-popup     Switch tmux helper to stock `display-popup`
   --module-only       Only repair files under ~/.config/tmux-session-manager/; do not edit init.lua / tmux.conf
@@ -180,8 +180,9 @@ fn parse_repair_args(args: &[String]) -> Result<DoctorCommand, String> {
             "-h" | "--help" | "help" => return Ok(DoctorCommand::Help),
             "rex" if target == Target::Auto => target = Target::Rex,
             "tmux" if target == Target::Auto => target = Target::Tmux,
-            "--key" => {
-                let value = next_value(args, &mut i, "--key")?;
+            "--keybind" | "--key" => {
+                let flag = args[i].as_str();
+                let value = next_value(args, &mut i, flag)?;
                 let trimmed = value.trim();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                     key = None;
@@ -524,21 +525,15 @@ fn extract_tmux_toggle_bin(text: &str) -> Option<&str> {
     None
 }
 
-fn extract_tmux_key_and_mode(helper_path: &Path) -> (Option<String>, Option<bool>) {
-    let Ok(text) = fs::read_to_string(helper_path) else {
-        return (None, None);
-    };
-    let mut key = None;
-    let mut floating = None;
+fn extract_tmux_floating_mode(helper_path: &Path) -> Option<bool> {
+    let text = fs::read_to_string(helper_path).ok()?;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("bind-key ") {
-            key = rest.split_whitespace().next().map(str::to_string);
-            floating = Some(trimmed.contains("--floating-pane"));
-            break;
+        if trimmed.contains("@mux-toggle") && !trimmed.starts_with('#') {
+            return Some(trimmed.contains("--floating-pane"));
         }
     }
-    (key, floating)
+    None
 }
 
 fn expand_home_vars(path: &str) -> PathBuf {
@@ -626,7 +621,7 @@ fn check_tmux(opts: &DoctorOptions) -> Vec<Check> {
     match &helper_path {
         Ok(path) if path.exists() => match fs::read_to_string(path) {
             Ok(text) => {
-                if text.contains("bind-key ") && text.contains(" toggle") {
+                if text.contains("@mux-toggle") && text.contains(" toggle") {
                     checks.push(Check::ok(format!(
                         "tmux helper valid: {}",
                         path.display()
@@ -634,7 +629,7 @@ fn check_tmux(opts: &DoctorOptions) -> Vec<Check> {
                 } else {
                     checks.push(Check::err(
                         format!("tmux helper outdated or corrupted: {}", path.display()),
-                        "missing `bind-key ... toggle`; run `mux repair tmux`",
+                        "missing `set -gq @mux-toggle ...`; run `mux repair tmux`",
                         true,
                     ));
                 }
@@ -926,13 +921,8 @@ fn repair_tmux(opts: &RepairOptions) -> Result<usize> {
     let mut actions = 0usize;
     let dir = helper_dir()?;
     let helper_path = dir.join("tmux.conf");
-    let (existing_key, existing_floating) = extract_tmux_key_and_mode(&helper_path);
+    let existing_floating = extract_tmux_floating_mode(&helper_path);
 
-    let key = opts
-        .key
-        .clone()
-        .or(existing_key)
-        .unwrap_or_else(|| DEFAULT_TMUX_KEY.to_string());
     let tmux_bin = opts.tmux_bin.as_deref().unwrap_or("tmux");
     let floating_pane = opts.floating_pane.unwrap_or_else(|| {
         let wanted = existing_floating.unwrap_or(false);
@@ -943,7 +933,7 @@ fn repair_tmux(opts: &RepairOptions) -> Result<usize> {
         }
     });
 
-    let rendered = render_tmux_conf(&key, floating_pane, opts.mux_bin.as_deref());
+    let rendered = render_tmux_conf(floating_pane, opts.mux_bin.as_deref());
     let needs_helper = fs::read_to_string(&helper_path).ok().as_deref() != Some(rendered.as_str());
     if needs_helper {
         if opts.dry_run {
@@ -966,10 +956,15 @@ fn repair_tmux(opts: &RepairOptions) -> Result<usize> {
         let already_included = rc_path.exists()
             && tmux_rc_includes_helper(&rc_path).unwrap_or(false);
         if !already_included {
+            let key = if opts.key_none {
+                None
+            } else {
+                Some(opts.key.as_deref().unwrap_or(DEFAULT_TMUX_KEY))
+            };
             if opts.dry_run {
                 println!("Would add source-file to tmux config: {}", rc_path.display());
             } else {
-                let block = tmux_include_block(&helper_path);
+                let block = tmux_include_block(&helper_path, key);
                 append_include_if_missing(
                     &rc_path,
                     TMUX_MARKER,
@@ -1062,7 +1057,7 @@ mod tests {
             Some("/opt/custom/mux-session-manager")
         );
 
-        let tmux_conf = render_tmux_conf("s", true, Some("/opt/custom/mux-session-manager"));
+        let tmux_conf = render_tmux_conf(true, Some("/opt/custom/mux-session-manager"));
         assert_eq!(
             extract_tmux_toggle_bin(&tmux_conf),
             Some("/opt/custom/mux-session-manager")

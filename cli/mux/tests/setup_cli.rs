@@ -21,7 +21,7 @@ fn setup_rex_writes_helper_and_is_idempotent() {
             .args([
                 "setup",
                 "rex",
-                "--key",
+                "--keybind",
                 "ctrl+a>s",
                 "--no-reload",
                 "--bin",
@@ -227,7 +227,7 @@ fn setup_tmux_writes_helper_and_supports_floating_pane() {
             "setup",
             "tmux",
             "--floating-pane",
-            "--key",
+            "--keybind",
             "s",
             "--no-reload",
             "--bin",
@@ -248,12 +248,20 @@ fn setup_tmux_writes_helper_and_supports_floating_pane() {
     let helper_text = fs::read_to_string(&helper).unwrap();
     assert!(
         helper_text.contains(
-            "bind-key s run-shell -b \"'/usr/local/bin/mux-session-manager' toggle --floating-pane\""
+            "set -gq @mux-toggle \"'/usr/local/bin/mux-session-manager' toggle --floating-pane\""
         ),
         "{helper_text}"
     );
+    assert!(
+        !helper_text.contains("\nbind-key "),
+        "helper must not define keybindings directly:\n{helper_text}"
+    );
     let rc_text = fs::read_to_string(&tmux_rc).unwrap();
     assert!(rc_text.contains("source-file -q"), "{rc_text}");
+    assert!(
+        rc_text.contains("bind-key s run-shell -b \"#{@mux-toggle}\""),
+        "{rc_text}"
+    );
 
     // Second run is idempotent.
     let again = Command::new(mux_bin())
@@ -477,7 +485,7 @@ elif sys.argv[1:3] == ["list-commands", "new-pane"]:
     fs::create_dir_all(helper.parent().unwrap()).unwrap();
     fs::write(
         &helper,
-        "bind-key g run-shell -b \"'/dead/path/mux' toggle --floating-pane\"\n",
+        "set -gq @mux-toggle \"'/dead/path/mux' toggle --floating-pane\"\n",
     )
     .unwrap();
 
@@ -503,8 +511,8 @@ elif sys.argv[1:3] == ["list-commands", "new-pane"]:
         "{before_out}"
     );
 
-    // Repair preserves custom key (`g`), downgrades unsupported --floating-pane to display-popup,
-    // and refreshes the binary path without duplicating source-file in ~/.tmux.conf.
+    // Repair downgrades unsupported --floating-pane to display-popup and
+    // refreshes the binary path without duplicating source-file in ~/.tmux.conf.
     let repaired = Command::new(mux_bin())
         .args([
             "repair",
@@ -527,7 +535,7 @@ elif sys.argv[1:3] == ["list-commands", "new-pane"]:
         String::from_utf8_lossy(&repaired.stderr)
     );
     let helper_after = fs::read_to_string(&helper).unwrap();
-    assert!(helper_after.contains("bind-key g "), "{helper_after}");
+    assert!(helper_after.contains("set -gq @mux-toggle "), "{helper_after}");
     assert!(!helper_after.contains("--floating-pane"), "{helper_after}");
     let rc_after = fs::read_to_string(home.join(".tmux.conf")).unwrap();
     assert!(!rc_after.contains("# mux-session-manager"), "{rc_after}");

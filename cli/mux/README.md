@@ -97,11 +97,12 @@ To wire up the floating session picker in Rex or tmux without custom dotfiles:
 
 ```bash
 # Rex: writes ~/.config/tmux-session-manager/rex.lua, includes it in init.lua,
-# binds ctrl+a>s (customize with --key or --key none), and reloads Rex
+# binds ctrl+a>s (customize with --keybind or --keybind none), and reloads Rex
 mux setup rex
 
-# tmux: writes ~/.config/tmux-session-manager/tmux.conf, sources it from
-# tmux.conf, and binds `<prefix> s` to `mux toggle` (stock `display-popup`)
+# tmux: writes ~/.config/tmux-session-manager/tmux.conf (defining `@mux-toggle`),
+# sources it from tmux.conf, and binds `<prefix> s` to `run-shell -b "#{@mux-toggle}"`
+# (customize with --keybind or --keybind none; uses stock `display-popup` by default)
 mux setup tmux
 
 # tmux with floating `new-pane` support:

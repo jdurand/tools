@@ -33,7 +33,7 @@ pub struct RexSetupOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TmuxSetupOptions {
-    pub key: String,
+    pub key: Option<String>,
     pub print_only: bool,
     pub module_only: bool,
     pub config_path: Option<PathBuf>,
@@ -52,21 +52,22 @@ pub struct ToggleOptions {
 pub fn help_text() -> &'static str {
     "\
 Usage:
-  mux setup rex  [--key <key>|none] [--print] [--module-only] [--config <path>] [--no-reload]
-  mux setup tmux [--key <key>] [--floating-pane] [--print] [--module-only] [--config <path>] [--no-reload]
+  mux setup rex  [--keybind <key>|none] [--print] [--module-only] [--config <path>] [--no-reload]
+  mux setup tmux [--keybind <key>|none] [--floating-pane] [--print] [--module-only] [--config <path>] [--no-reload]
   mux toggle     [--floating-pane]
 
 Commands:
   setup rex    Write ~/.config/tmux-session-manager/rex.lua and include it in Rex's init.lua.
                Registers the `mux_session_manager` action (local + remote switch-back) and
-               binds it (default: ctrl+a>s; pass `--key none` to skip binding).
-  setup tmux   Write ~/.config/tmux-session-manager/tmux.conf and source it from tmux.conf.
-               Binds `<prefix> s` (override with `--key`) to `mux toggle` using `display-popup`
-               by default, or floating `new-pane` with `--floating-pane`.
+               binds it in init.lua (default: ctrl+a>s; pass `--keybind none` to skip binding).
+  setup tmux   Write ~/.config/tmux-session-manager/tmux.conf (defining `@mux-toggle`) and
+               source it from tmux.conf with a keybinding (default: `<prefix> s`; pass
+               `--keybind none` to skip binding). Uses `display-popup` by default, or floating
+               `new-pane` with `--floating-pane`.
   toggle       Toggle the mux popup/floating pane inside the current tmux session.
 
 Options:
-  --key <key>        Shortcut to bind (Rex default: ctrl+a>s, tmux default: s)
+  --keybind <key>|none   Shortcut to bind in init.lua / tmux.conf (alias: --key; Rex default: ctrl+a>s, tmux default: s)
   --floating-pane    Use floating `new-pane` instead of `display-popup` (tmux)
   --print            Print the generated helper config to stdout without writing files
   --module-only      Write only the helper under ~/.config/tmux-session-manager/; do not edit init.lua / tmux.conf
@@ -118,8 +119,9 @@ fn parse_rex_setup(args: &[String]) -> Result<SetupCommand, String> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(SetupCommand::Help),
-            "--key" => {
-                let value = next_value(args, &mut i, "--key")?;
+            "--keybind" | "--key" => {
+                let flag = args[i].as_str();
+                let value = next_value(args, &mut i, flag)?;
                 let trimmed = value.trim();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                     key = None;
@@ -148,7 +150,7 @@ fn parse_rex_setup(args: &[String]) -> Result<SetupCommand, String> {
 }
 
 fn parse_tmux_setup(args: &[String]) -> Result<SetupCommand, String> {
-    let mut key = DEFAULT_TMUX_KEY.to_string();
+    let mut key = Some(DEFAULT_TMUX_KEY.to_string());
     let mut print_only = false;
     let mut module_only = false;
     let mut config_path = None;
@@ -160,13 +162,15 @@ fn parse_tmux_setup(args: &[String]) -> Result<SetupCommand, String> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(SetupCommand::Help),
-            "--key" => {
-                let value = next_value(args, &mut i, "--key")?;
+            "--keybind" | "--key" => {
+                let flag = args[i].as_str();
+                let value = next_value(args, &mut i, flag)?;
                 let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    return Err("--key cannot be empty".to_string());
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                    key = None;
+                } else {
+                    key = Some(trimmed.to_string());
                 }
-                key = trimmed.to_string();
             }
             "--floating-pane" => floating_pane = true,
             "--print" => print_only = true,
@@ -488,7 +492,7 @@ return M
     )
 }
 
-pub fn render_tmux_conf(key: &str, floating_pane: bool, mux_bin_override: Option<&str>) -> String {
+pub fn render_tmux_conf(floating_pane: bool, mux_bin_override: Option<&str>) -> String {
     let bin = preferred_mux_bin(mux_bin_override).unwrap_or_else(|| "mux-session-manager".into());
     let flag = if floating_pane {
         " --floating-pane"
@@ -497,7 +501,7 @@ pub fn render_tmux_conf(key: &str, floating_pane: bool, mux_bin_override: Option
     };
     let toggle_cmd = format!("{} toggle{flag}", shell_quote(&bin));
     format!(
-        "# Managed by `mux setup tmux`. Re-run `mux setup tmux` to update.\nbind-key {key} run-shell -b \"{toggle_cmd}\"\n"
+        "# Managed by `mux setup tmux`. Re-run `mux setup tmux` to update.\n# Bind in your tmux config with: bind-key s run-shell -b \"#{{@mux-toggle}}\"\nset -gq @mux-toggle \"{toggle_cmd}\"\n"
     )
 }
 
@@ -512,11 +516,17 @@ pub(crate) fn rex_include_block(helper_path: &Path, key: Option<&str>) -> String
     }
 }
 
-pub(crate) fn tmux_include_block(helper_path: &Path) -> String {
-    format!(
+pub(crate) fn tmux_include_block(helper_path: &Path, key: Option<&str>) -> String {
+    let mut block = format!(
         "{TMUX_MARKER}\nsource-file -q \"{}\"\n",
         helper_path.display()
-    )
+    );
+    if let Some(binding) = key {
+        block.push_str(&format!(
+            "bind-key {binding} run-shell -b \"#{{@mux-toggle}}\"\n"
+        ));
+    }
+    block
 }
 
 pub(crate) fn append_include_if_missing(
@@ -598,7 +608,7 @@ fn run_rex_setup(opts: RexSetupOptions) -> Result<()> {
 }
 
 fn run_tmux_setup(opts: TmuxSetupOptions) -> Result<()> {
-    let rendered = render_tmux_conf(&opts.key, opts.floating_pane, opts.mux_bin.as_deref());
+    let rendered = render_tmux_conf(opts.floating_pane, opts.mux_bin.as_deref());
     if opts.print_only {
         print!("{rendered}");
         return Ok(());
@@ -616,7 +626,7 @@ fn run_tmux_setup(opts: TmuxSetupOptions) -> Result<()> {
         None => default_tmux_config_path()?,
     };
     if !opts.module_only {
-        let block = tmux_include_block(&helper_path);
+        let block = tmux_include_block(&helper_path, opts.key.as_deref());
         let added = append_include_if_missing(
             &rc_path,
             TMUX_MARKER,
@@ -791,7 +801,7 @@ mod tests {
             "mux",
             "setup",
             "rex",
-            "--key",
+            "--keybind",
             "cmd+k",
             "--module-only",
             "--no-reload",
@@ -827,14 +837,14 @@ mod tests {
             })
         );
 
-        let tmux: Vec<String> = ["mux", "setup", "tmux", "--floating-pane", "--key", "f"]
+        let tmux: Vec<String> = ["mux", "setup", "tmux", "--floating-pane", "--keybind", "f"]
             .into_iter()
             .map(String::from)
             .collect();
         assert_eq!(
             parse_command(&tmux).unwrap().unwrap(),
             SetupCommand::Tmux(TmuxSetupOptions {
-                key: "f".into(),
+                key: Some("f".into()),
                 print_only: false,
                 module_only: false,
                 config_path: None,
