@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 mod config;
 mod core;
+mod doctor;
 mod picker;
 mod plugins;
+mod setup;
 mod update;
 
 use config::Config;
@@ -35,6 +37,32 @@ async fn main() -> Result<()> {
     if let Some(parsed) = core::rex_handoff::parse_command(&argv) {
         match parsed {
             Ok(command) => return core::rex_handoff::run_command(command).await,
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if let Some(parsed) = setup::parse_command(&argv) {
+        match parsed {
+            Ok(command) => return setup::run_command(command).await,
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if let Some(parsed) = doctor::parse_command(&argv) {
+        match parsed {
+            Ok(command) => {
+                let code = doctor::run_command(command)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
             Err(msg) => {
                 eprintln!("{msg}");
                 std::process::exit(2);
