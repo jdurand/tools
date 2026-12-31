@@ -259,7 +259,9 @@ fn setup_tmux_writes_helper_and_supports_floating_pane() {
     let rc_text = fs::read_to_string(&tmux_rc).unwrap();
     assert!(rc_text.contains("source-file -q"), "{rc_text}");
     assert!(
-        rc_text.contains("bind-key s run-shell -b \"#{@mux-toggle}\""),
+        rc_text.contains(
+            "bind-key s run-shell -b \"#{@mux-toggle} --pane '#{pane_id}' --client '#{client_tty}'\""
+        ),
         "{rc_text}"
     );
 
@@ -325,23 +327,36 @@ if sys.argv[1:3] == ["display-message", "-p"]:
     let kill_log = run("%9\tmux-session-manager --no-popup\twork\t/tmp/repo", &[]);
     assert!(kill_log.contains("kill-pane -t %9"), "{kill_log}");
 
-    // 2. Normal pane (stock display-popup).
-    let popup_log = run("%2\tfish\twork\t/tmp/repo", &[]);
+    // 2. Normal pane (stock display-popup) with explicit pane & client targeting.
+    let popup_log = run(
+        "%2\tfish\twork\t/tmp/repo\t/dev/ttys004",
+        &["--pane", "%2", "--client", "/dev/ttys004"],
+    );
     assert!(
-        popup_log.contains("display-popup -E -w 60% -h 40% -d /tmp/repo '/usr/local/bin/mux-session-manager' --no-popup"),
+        popup_log.contains("display-message -p -t %2 "),
+        "{popup_log}"
+    );
+    assert!(
+        popup_log.contains("display-popup -E -c /dev/ttys004 -t %2 -w 60% -h 40% -d /tmp/repo '/usr/local/bin/mux-session-manager' --no-popup"),
         "{popup_log}"
     );
 
-    // 3. Normal pane (--floating-pane).
-    let float_log = run("%2\tfish\twork\t/tmp/repo", &["--floating-pane"]);
+    // 3. Normal pane (--floating-pane) with explicit pane targeting.
+    let float_log = run("%2\tfish\twork\t/tmp/repo", &["--floating-pane", "--pane", "%2"]);
     assert!(
-        float_log.contains("new-pane -c /tmp/repo -x 60% -y 40% -X 20% -Y 30% -S fg=#33ccff -R fg=#33ccff '/usr/local/bin/mux-session-manager' --no-popup"),
+        float_log.contains("new-pane -t %2 -c /tmp/repo -x 60% -y 40% -X 20% -Y 30% -S fg=#33ccff -R fg=#33ccff '/usr/local/bin/mux-session-manager' --no-popup"),
         "{float_log}"
     );
 
-    // 4. Scratch session -> detaches client and re-invokes `mux toggle` preserving mode.
-    let scratch_log = run("%5\tfish\tscratch-terminal\t/tmp/repo", &["--floating-pane"]);
-    assert!(scratch_log.contains("detach-client"), "{scratch_log}");
+    // 4. Scratch session -> detaches targeted client and re-invokes `mux toggle` preserving mode.
+    let scratch_log = run(
+        "%5\tfish\tscratch-terminal\t/tmp/repo\t/dev/ttys009",
+        &["--floating-pane", "--client", "/dev/ttys009"],
+    );
+    assert!(
+        scratch_log.contains("detach-client -t /dev/ttys009"),
+        "{scratch_log}"
+    );
     assert!(
         scratch_log.contains("run-shell -b '/usr/local/bin/mux-session-manager' toggle --floating-pane"),
         "{scratch_log}"
@@ -411,7 +426,10 @@ elif args == ["actions", "--json"]:
     assert!(!doc_before.status.success());
     let before_out = String::from_utf8_lossy(&doc_before.stdout);
     assert!(before_out.contains("outdated or corrupted"), "{before_out}");
-    assert!(before_out.contains("missing binary"), "{before_out}");
+    assert!(
+        before_out.contains("missing or non-executable binary"),
+        "{before_out}"
+    );
     assert!(before_out.contains("does not include mux helper"), "{before_out}");
 
     // 2. Repair --dry-run does not modify files.
@@ -510,7 +528,10 @@ elif sys.argv[1:3] == ["list-commands", "new-pane"]:
         .unwrap();
     assert!(!doc_before.status.success());
     let before_out = String::from_utf8_lossy(&doc_before.stdout);
-    assert!(before_out.contains("missing binary"), "{before_out}");
+    assert!(
+        before_out.contains("missing or non-executable binary"),
+        "{before_out}"
+    );
     assert!(before_out.contains("lacks `new-pane -X/-Y`"), "{before_out}");
     // Modular 1-level source-file include must be recognized (no false error).
     assert!(
@@ -591,9 +612,17 @@ fn setup_updates_managed_keybind_in_place_and_quotes_special_tmux_keys() {
     assert!(out.status.success());
     let rc_semi = fs::read_to_string(&tmux_rc).unwrap();
     assert!(
-        rc_semi.contains("bind-key ';' run-shell -b \"#{@mux-toggle}\""),
+        rc_semi.contains(
+            "bind-key ';' run-shell -b \"#{@mux-toggle} --pane '#{pane_id}' --client '#{client_tty}'\""
+        ),
         "{rc_semi}"
     );
+
+    // Adding a second user-defined shortcut immediately after the managed block
+    // must be preserved when rerunning `mux setup tmux`.
+    let mut with_extra = rc_semi.clone();
+    with_extra.push_str("bind-key S run-shell -b \"#{@mux-toggle}\"\n");
+    fs::write(&tmux_rc, &with_extra).unwrap();
 
     let out_none = Command::new(mux_bin())
         .args(["setup", "tmux", "--keybind", "none", "--no-reload"])
@@ -606,7 +635,11 @@ fn setup_updates_managed_keybind_in_place_and_quotes_special_tmux_keys() {
     let rc_none = fs::read_to_string(&tmux_rc).unwrap();
     assert!(rc_none.contains("# user tmux config"), "{rc_none}");
     assert!(rc_none.contains("source-file -q"), "{rc_none}");
-    assert!(!rc_none.contains("bind-key "), "{rc_none}");
+    assert!(!rc_none.contains("bind-key ';'"), "{rc_none}");
+    assert!(
+        rc_none.contains("bind-key S run-shell -b \"#{@mux-toggle}\""),
+        "adjacent user binding must not be deleted:\n{rc_none}"
+    );
 }
 
 #[test]
@@ -767,5 +800,116 @@ fn doctor_detects_commented_includes_and_quoted_modular_paths_and_repair_refresh
     assert!(
         helper_text.contains(&custom_bin.display().to_string()),
         "expected --bin to update healthy helper:\n{helper_text}"
+    );
+}
+
+#[test]
+fn repair_tmux_does_not_steal_unrelated_user_key_and_doctor_rejects_non_executable_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let xdg = home.join(".config");
+
+    let fake_tmux = dir.path().join("tmux");
+    fs::write(&fake_tmux, "#!/bin/sh\necho 'tmux 3.4'\n").unwrap();
+    fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Unmarked tmux.conf with an unrelated `bind r` must keep default `s` on repair.
+    let tmux_rc = home.join(".tmux.conf");
+    fs::write(&tmux_rc, "bind r source-file ~/.tmux.conf\n").unwrap();
+
+    let non_exec = dir.path().join("not-executable-mux");
+    fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let helper = xdg.join("tmux-session-manager/tmux.conf");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    fs::write(
+        &helper,
+        format!("set -gq @mux-toggle \"'{}' toggle\"\n", non_exec.display()),
+    )
+    .unwrap();
+
+    let doc = Command::new(mux_bin())
+        .args([
+            "doctor",
+            "tmux",
+            "--tmux-bin",
+            &fake_tmux.display().to_string(),
+        ])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(!doc.status.success());
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_out.contains("missing or non-executable binary"),
+        "expected mode-0644 binary to fail doctor:\n{doc_out}"
+    );
+
+    let rep = Command::new(mux_bin())
+        .args([
+            "repair",
+            "tmux",
+            "--no-reload",
+            "--bin",
+            &mux_bin().display().to_string(),
+            "--tmux-bin",
+            &fake_tmux.display().to_string(),
+        ])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(rep.status.success());
+    let rc_after = fs::read_to_string(&tmux_rc).unwrap();
+    assert!(
+        rc_after.contains("bind-key s run-shell -b"),
+        "expected default `s` binding, not user's `r`:\n{rc_after}"
+    );
+    assert!(
+        !rc_after.contains("bind-key r run-shell -b"),
+        "repair must not adopt unrelated user binding:\n{rc_after}"
+    );
+}
+
+#[test]
+fn doctor_warns_on_relative_tmux_source_file_includes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let xdg = home.join(".config");
+
+    let fake_tmux = dir.path().join("tmux");
+    fs::write(&fake_tmux, "#!/bin/sh\necho 'tmux 3.4'\n").unwrap();
+    fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(home.join(".tmux.conf"), "source-file keymaps.conf\n").unwrap();
+    let helper = xdg.join("tmux-session-manager/tmux.conf");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    fs::write(
+        &helper,
+        format!("set -gq @mux-toggle \"'{}' toggle\"\n", mux_bin().display()),
+    )
+    .unwrap();
+
+    let doc = Command::new(mux_bin())
+        .args([
+            "doctor",
+            "tmux",
+            "--tmux-bin",
+            &fake_tmux.display().to_string(),
+        ])
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(doc.status.success());
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_out.contains("relative source-file include"),
+        "expected relative include warning:\n{doc_out}"
     );
 }

@@ -47,6 +47,8 @@ pub struct ToggleOptions {
     pub floating_pane: bool,
     pub tmux_bin: Option<String>,
     pub mux_bin: Option<String>,
+    pub pane: Option<String>,
+    pub client: Option<String>,
 }
 
 pub fn help_text() -> &'static str {
@@ -198,6 +200,8 @@ fn parse_toggle_args(args: &[String]) -> Result<SetupCommand, String> {
     let mut floating_pane = false;
     let mut tmux_bin = None;
     let mut mux_bin = None;
+    let mut pane = None;
+    let mut client = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -206,6 +210,8 @@ fn parse_toggle_args(args: &[String]) -> Result<SetupCommand, String> {
             "--floating-pane" => floating_pane = true,
             "--tmux-bin" => tmux_bin = Some(next_value(args, &mut i, "--tmux-bin")?),
             "--bin" => mux_bin = Some(next_value(args, &mut i, "--bin")?),
+            "--pane" => pane = Some(next_value(args, &mut i, "--pane")?),
+            "--client" => client = Some(next_value(args, &mut i, "--client")?),
             other => return Err(format!("unknown flag '{other}' for `mux toggle`")),
         }
         i += 1;
@@ -215,6 +221,8 @@ fn parse_toggle_args(args: &[String]) -> Result<SetupCommand, String> {
         floating_pane,
         tmux_bin: tmux_bin.filter(|value| !value.trim().is_empty()),
         mux_bin: mux_bin.filter(|value| !value.trim().is_empty()),
+        pane: pane.filter(|value| !value.trim().is_empty()),
+        client: client.filter(|value| !value.trim().is_empty()),
     }))
 }
 
@@ -462,33 +470,61 @@ pub(crate) fn tmux_rc_has_active_include_line(line: &str) -> bool {
         .is_some_and(|target| target.contains("tmux-session-manager/tmux.conf"))
 }
 
-pub(crate) fn tmux_rc_includes_helper(rc_path: &Path) -> Result<bool> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TmuxIncludeStatus {
+    Found,
+    Missing,
+    UnverifiableRelative(Vec<String>),
+}
+
+fn resolve_absolute_or_home_tmux_path(target: &str) -> Option<PathBuf> {
+    if target.starts_with("~/")
+        || target.starts_with("$HOME/")
+        || target.starts_with("${HOME}/")
+        || target.starts_with('/')
+    {
+        Some(expand_home_vars(target))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn tmux_rc_include_status(rc_path: &Path) -> Result<TmuxIncludeStatus> {
     let text = fs::read_to_string(rc_path)?;
     if text.lines().any(tmux_rc_has_active_include_line) {
-        return Ok(true);
+        return Ok(TmuxIncludeStatus::Found);
     }
-    // Check one level of `source-file` / `source` includes for modular configs.
-    let rc_dir = rc_path.parent().unwrap_or_else(|| Path::new("."));
+    // Check one level of absolute/home `source-file` / `source` includes.
+    // Relative `source-file` paths resolve against tmux's working directory
+    // rather than the RC file's parent, so report them as unverifiable instead
+    // of guessing against `rc_path.parent()`.
+    let mut relative_includes = Vec::new();
     for line in text.lines() {
         let Some(target) = tmux_source_target(line) else {
             continue;
         };
-        let resolved = if target.starts_with("~/")
-            || target.starts_with("$HOME/")
-            || target.starts_with("${HOME}/")
-            || target.starts_with('/')
-        {
-            expand_home_vars(&target)
-        } else {
-            rc_dir.join(&target)
+        let Some(resolved) = resolve_absolute_or_home_tmux_path(&target) else {
+            relative_includes.push(target);
+            continue;
         };
         if let Ok(nested) = fs::read_to_string(&resolved) {
             if nested.lines().any(tmux_rc_has_active_include_line) {
-                return Ok(true);
+                return Ok(TmuxIncludeStatus::Found);
             }
         }
     }
-    Ok(false)
+    if relative_includes.is_empty() {
+        Ok(TmuxIncludeStatus::Missing)
+    } else {
+        Ok(TmuxIncludeStatus::UnverifiableRelative(relative_includes))
+    }
+}
+
+pub(crate) fn tmux_rc_includes_helper(rc_path: &Path) -> Result<bool> {
+    Ok(matches!(
+        tmux_rc_include_status(rc_path)?,
+        TmuxIncludeStatus::Found
+    ))
 }
 
 pub(crate) fn tmux_rc_mentions_mux(rc_path: &Path) -> bool {
@@ -501,19 +537,12 @@ pub(crate) fn tmux_rc_mentions_mux(rc_path: &Path) -> bool {
     {
         return true;
     }
-    let rc_dir = rc_path.parent().unwrap_or_else(|| Path::new("."));
     for line in text.lines() {
         let Some(target) = tmux_source_target(line) else {
             continue;
         };
-        let resolved = if target.starts_with("~/")
-            || target.starts_with("$HOME/")
-            || target.starts_with("${HOME}/")
-            || target.starts_with('/')
-        {
-            expand_home_vars(&target)
-        } else {
-            rc_dir.join(&target)
+        let Some(resolved) = resolve_absolute_or_home_tmux_path(&target) else {
+            continue;
         };
         if let Ok(nested) = fs::read_to_string(&resolved) {
             if nested.contains(TMUX_MARKER)
@@ -546,7 +575,10 @@ local M = {{
 local last_local_session = nil
 
 local function mux_binary()
-{override_line}  local candidates = {{}}
+{override_line}  if configured and configured ~= "" and not configured:find("/", 1, true) then
+    return configured
+  end
+  local candidates = {{}}
   if configured and configured ~= "" then
     candidates[#candidates + 1] = configured
   end
@@ -738,8 +770,9 @@ pub fn render_tmux_conf(floating_pane: bool, mux_bin_override: Option<&str>) -> 
         ""
     };
     let toggle_cmd = format!("{} toggle{flag}", shell_quote(&bin));
+    let quoted_cmd = tmux_quote_arg(&toggle_cmd);
     format!(
-        "# Managed by `mux setup tmux`. Re-run `mux setup tmux` to update.\n# Bind in your tmux config with: bind-key s run-shell -b \"#{{@mux-toggle}}\"\nset -gq @mux-toggle \"{toggle_cmd}\"\n"
+        "# Managed by `mux setup tmux`. Re-run `mux setup tmux` to update.\n# Bind in your tmux config with: bind-key s run-shell -b \"#{{@mux-toggle}} --pane '#{{pane_id}}' --client '#{{client_tty}}'\"\nset -gq @mux-toggle {quoted_cmd}\n"
     )
 }
 
@@ -756,12 +789,12 @@ pub(crate) fn rex_include_block(helper_path: &Path, key: Option<&str>) -> String
 
 pub(crate) fn tmux_include_block(helper_path: &Path, key: Option<&str>) -> String {
     let mut block = format!(
-        "{TMUX_MARKER}\nsource-file -q \"{}\"\n",
-        helper_path.display()
+        "{TMUX_MARKER}\nsource-file -q {}\n",
+        tmux_quote_arg(&helper_path.display().to_string())
     );
     if let Some(binding) = key {
         block.push_str(&format!(
-            "bind-key {} run-shell -b \"#{{@mux-toggle}}\"\n",
+            "bind-key {} run-shell -b \"#{{@mux-toggle}} --pane '#{{pane_id}}' --client '#{{client_tty}}'\"\n",
             tmux_quote_arg(binding)
         ));
     }
@@ -790,11 +823,17 @@ fn managed_rex_block_range(lines: &[&str]) -> Option<(usize, usize)> {
 fn managed_tmux_block_range(lines: &[&str]) -> Option<(usize, usize)> {
     let start = lines.iter().position(|line| line.trim() == TMUX_MARKER)?;
     let mut end = start + 1;
+    let mut seen_source = false;
+    let mut seen_bind = false;
     while let Some(next) = lines.get(end) {
-        if next.contains("tmux-session-manager/tmux.conf")
-            || next.contains("@mux-toggle")
-            || (next.contains("bind-key") && next.contains("mux-session-manager"))
+        if !seen_source && next.contains("tmux-session-manager/tmux.conf") {
+            seen_source = true;
+            end += 1;
+        } else if !seen_bind
+            && (next.contains("@mux-toggle")
+                || (next.contains("bind-key") && next.contains("mux-session-manager")))
         {
+            seen_bind = true;
             end += 1;
         } else {
             break;
@@ -826,9 +865,9 @@ pub(crate) fn extract_managed_rex_key(text: &str) -> Option<Option<String>> {
 
 pub(crate) fn extract_managed_tmux_key(block: &str) -> Option<Option<String>> {
     let lines: Vec<&str> = block.lines().collect();
-    let range = managed_tmux_block_range(&lines).unwrap_or((0, lines.len()));
+    let (start, end) = managed_tmux_block_range(&lines)?;
     let mut found_source = false;
-    for line in &lines[range.0..range.1] {
+    for line in &lines[start..end] {
         if tmux_rc_has_active_include_line(line) {
             found_source = true;
         }
@@ -1060,7 +1099,7 @@ fn run_tmux_setup(opts: TmuxSetupOptions) -> Result<()> {
     Ok(())
 }
 
-fn is_mux_pane_command(start_cmd: &str) -> bool {
+fn is_mux_pane_command(start_cmd: &str, expected_exe: Option<&str>) -> bool {
     let mut trimmed = start_cmd.trim();
     if trimmed.is_empty() {
         return false;
@@ -1081,12 +1120,21 @@ fn is_mux_pane_command(start_cmd: &str) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(first.as_str());
-    let mentions_mux = matches!(
-        exe_name,
-        "mux" | "mux-session-manager" | "tmux-session-manager"
-    ) || tokens
-        .iter()
-        .any(|tok| tok.contains("mux-session-manager") || tok.contains("tmux-session-manager"));
+    let matches_expected = expected_exe.is_some_and(|expected| {
+        let expected_name = Path::new(expected)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(expected);
+        first == expected || exe_name == expected_name
+    });
+    let mentions_mux = matches_expected
+        || matches!(
+            exe_name,
+            "mux" | "mux-session-manager" | "tmux-session-manager"
+        )
+        || tokens
+            .iter()
+            .any(|tok| tok.contains("mux-session-manager") || tok.contains("tmux-session-manager"));
     has_no_popup && mentions_mux
 }
 
@@ -1105,12 +1153,24 @@ fn centered_offset(size: &str, fallback: &str) -> String {
 
 async fn run_tmux_toggle(opts: ToggleOptions) -> Result<()> {
     let tmux = opts.tmux_bin.as_deref().unwrap_or("tmux");
-    let output = Command::new(tmux)
-        .args([
-            "display-message",
-            "-p",
-            "#{pane_id}\t#{pane_start_command}\t#{session_name}\t#{pane_current_path}",
-        ])
+    let exe = match opts.mux_bin.as_deref() {
+        Some(path) => path.to_string(),
+        None => std::env::current_exe()?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let requested_pane = opts
+        .pane
+        .clone()
+        .or_else(|| std::env::var("TMUX_PANE").ok().filter(|v| !v.trim().is_empty()));
+
+    let mut query_cmd = Command::new(tmux);
+    query_cmd.args(["display-message", "-p"]);
+    if let Some(ref pane) = requested_pane {
+        query_cmd.args(["-t", pane]);
+    }
+    query_cmd.arg("#{pane_id}\t#{pane_start_command}\t#{session_name}\t#{pane_current_path}\t#{client_tty}");
+    let output = query_cmd
         .output()
         .with_context(|| format!("failed to query tmux via {tmux}"))?;
     if !output.status.success() {
@@ -1121,13 +1181,25 @@ async fn run_tmux_toggle(opts: ToggleOptions) -> Result<()> {
     }
 
     let line = String::from_utf8_lossy(&output.stdout);
-    let mut parts = line.trim_end_matches('\n').splitn(4, '\t');
-    let pane_id = parts.next().unwrap_or_default();
+    let mut parts = line.trim_end_matches('\n').splitn(5, '\t');
+    let queried_pane = parts.next().unwrap_or_default();
     let start_cmd = parts.next().unwrap_or_default();
     let session_name = parts.next().unwrap_or_default();
     let current_path = parts.next().unwrap_or_default();
+    let queried_client = parts.next().unwrap_or_default();
 
-    if !pane_id.is_empty() && is_mux_pane_command(start_cmd) {
+    let pane_id = if !queried_pane.is_empty() {
+        queried_pane
+    } else {
+        requested_pane.as_deref().unwrap_or_default()
+    };
+    let target_client = opts
+        .client
+        .as_deref()
+        .filter(|c| !c.is_empty())
+        .or_else(|| (!queried_client.is_empty()).then_some(queried_client));
+
+    if !pane_id.is_empty() && is_mux_pane_command(start_cmd, Some(&exe)) {
         let status = Command::new(tmux)
             .args(["kill-pane", "-t", pane_id])
             .status()
@@ -1150,18 +1222,17 @@ async fn run_tmux_toggle(opts: ToggleOptions) -> Result<()> {
         config.ui_settings.popup_height.trim().to_string()
     };
 
-    let exe = match opts.mux_bin.as_deref() {
-        Some(path) => path.to_string(),
-        None => std::env::current_exe()?
-            .to_string_lossy()
-            .into_owned(),
-    };
     let picker_cmd = format!("{} --no-popup", shell_quote(&exe));
 
     if is_floating_session(session_name) {
         // Close a persistent floating session popup first, then re-invoke
         // `mux toggle` in the parent client to preserve mode and dimensions.
-        let _ = Command::new(tmux).arg("detach-client").status();
+        let mut detach = Command::new(tmux);
+        detach.arg("detach-client");
+        if let Some(client) = target_client {
+            detach.args(["-t", client]);
+        }
+        let _ = detach.status();
         let mut relaunch = format!("{} toggle", shell_quote(&exe));
         if opts.floating_pane {
             relaunch.push_str(" --floating-pane");
@@ -1187,6 +1258,9 @@ async fn run_tmux_toggle(opts: ToggleOptions) -> Result<()> {
         let y_offset = centered_offset(&height, "30%");
         let mut cmd = Command::new(tmux);
         cmd.arg("new-pane");
+        if !pane_id.is_empty() {
+            cmd.args(["-t", pane_id]);
+        }
         if !current_path.is_empty() {
             cmd.args(["-c", current_path]);
         }
@@ -1209,7 +1283,14 @@ async fn run_tmux_toggle(opts: ToggleOptions) -> Result<()> {
         .with_context(|| format!("failed to open floating pane via {tmux}"))?
     } else {
         let mut cmd = Command::new(tmux);
-        cmd.args(["display-popup", "-E", "-w", &width, "-h", &height]);
+        cmd.args(["display-popup", "-E"]);
+        if let Some(client) = target_client {
+            cmd.args(["-c", client]);
+        }
+        if !pane_id.is_empty() {
+            cmd.args(["-t", pane_id]);
+        }
+        cmd.args(["-w", &width, "-h", &height]);
         if !current_path.is_empty() {
             cmd.args(["-d", current_path]);
         }
@@ -1286,16 +1367,26 @@ mod tests {
             })
         );
 
-        let toggle: Vec<String> = ["mux", "toggle", "--floating-pane"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let toggle: Vec<String> = [
+            "mux",
+            "toggle",
+            "--floating-pane",
+            "--pane",
+            "%7",
+            "--client",
+            "/dev/ttys001",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         assert_eq!(
             parse_command(&toggle).unwrap().unwrap(),
             SetupCommand::Toggle(ToggleOptions {
                 floating_pane: true,
                 tmux_bin: None,
                 mux_bin: None,
+                pane: Some("%7".into()),
+                client: Some("/dev/ttys001".into()),
             })
         );
 
@@ -1305,14 +1396,27 @@ mod tests {
 
     #[test]
     fn recognizes_mux_pane_start_commands() {
-        assert!(is_mux_pane_command("tmux-session-manager --no-popup"));
-        assert!(is_mux_pane_command("mux-session-manager --no-popup"));
-        assert!(is_mux_pane_command("'/Users/me/.local/bin/mux-session-manager' --no-popup"));
-        assert!(is_mux_pane_command("\"'/Users/me/.local/bin/mux' --no-popup\""));
-        assert!(is_mux_pane_command("\"'/Users/me/dir with spaces/mux-session-manager' --no-popup\""));
-        assert!(is_mux_pane_command("mux --no-popup"));
-        assert!(!is_mux_pane_command("lazygit"));
-        assert!(!is_mux_pane_command("tmux-session-manager"));
+        assert!(is_mux_pane_command("tmux-session-manager --no-popup", None));
+        assert!(is_mux_pane_command("mux-session-manager --no-popup", None));
+        assert!(is_mux_pane_command(
+            "'/Users/me/.local/bin/mux-session-manager' --no-popup",
+            None
+        ));
+        assert!(is_mux_pane_command(
+            "\"'/Users/me/.local/bin/mux' --no-popup\"",
+            None
+        ));
+        assert!(is_mux_pane_command(
+            "\"'/Users/me/dir with spaces/mux-session-manager' --no-popup\"",
+            None
+        ));
+        assert!(is_mux_pane_command(
+            "'/opt/bin/custom-mux' --no-popup",
+            Some("/opt/bin/custom-mux")
+        ));
+        assert!(is_mux_pane_command("mux --no-popup", None));
+        assert!(!is_mux_pane_command("lazygit", None));
+        assert!(!is_mux_pane_command("tmux-session-manager", None));
     }
 
     #[test]

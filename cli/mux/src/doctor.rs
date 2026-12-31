@@ -10,9 +10,10 @@ use crate::core::rex_handoff::resolve_rex_binary;
 use crate::setup::{
     default_rex_config_path, default_tmux_config_path, extract_managed_rex_key,
     extract_managed_tmux_key, helper_dir, render_rex_lua, render_tmux_conf, rex_include_block,
-    rex_rc_has_active_include, rex_rc_mentions_mux, tmux_include_block, tmux_rc_includes_helper,
-    tmux_rc_mentions_mux, unbind_previous_tmux_key, upsert_managed_rex_include,
-    upsert_managed_tmux_include, UpsertOutcome, DEFAULT_REX_KEY, DEFAULT_TMUX_KEY,
+    rex_rc_has_active_include, rex_rc_mentions_mux, tmux_include_block, tmux_rc_include_status,
+    tmux_rc_mentions_mux, tokenize_tmux_line, unbind_previous_tmux_key,
+    upsert_managed_rex_include, upsert_managed_tmux_include, TmuxIncludeStatus, UpsertOutcome,
+    DEFAULT_REX_KEY, DEFAULT_TMUX_KEY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,14 +277,6 @@ fn targets_to_check(requested: Target) -> (bool, bool) {
     }
 }
 
-fn binary_exists(bin: &str) -> bool {
-    if bin.contains('/') {
-        Path::new(bin).exists()
-    } else {
-        command_exists(bin)
-    }
-}
-
 fn check_common() -> Vec<Check> {
     let mut checks = Vec::new();
     match Config::get_config_path() {
@@ -344,13 +337,34 @@ fn check_common() -> Vec<Check> {
     checks
 }
 
-fn extract_configured_lua_bin(text: &str) -> Option<&str> {
+fn unescape_lua_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_configured_lua_bin(text: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("local configured = \"") {
             if let Some(path) = rest.strip_suffix('"') {
                 if !path.is_empty() {
-                    return Some(path);
+                    return Some(unescape_lua_string(path));
                 }
             }
         }
@@ -391,9 +405,9 @@ fn rex_helper_issues(helper_path: &Path) -> Vec<Check> {
         ));
     }
     if let Some(configured) = extract_configured_lua_bin(&text) {
-        if !binary_exists(configured) {
+        if !command_exists(&configured) {
             checks.push(Check::err(
-                format!("Rex helper references missing binary: {configured}"),
+                format!("Rex helper references missing or non-executable binary: {configured}"),
                 "run `mux repair rex` to refresh the binary path",
                 true,
             ));
@@ -550,19 +564,19 @@ fn check_rex(opts: &DoctorOptions) -> Vec<Check> {
     checks
 }
 
-fn extract_tmux_toggle_bin(text: &str) -> Option<&str> {
+fn extract_tmux_toggle_bin(text: &str) -> Option<String> {
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || !trimmed.contains(" toggle") {
+        let tokens = tokenize_tmux_line(line);
+        let Some(opt_idx) = tokens.iter().position(|tok| tok == "@mux-toggle") else {
             continue;
-        }
-        if let Some(start) = trimmed.find("\"'") {
-            let after = &trimmed[start + 2..];
-            if let Some(end) = after.find('\'') {
-                let candidate = &after[..end];
-                if !candidate.is_empty() {
-                    return Some(candidate);
-                }
+        };
+        let Some(value) = tokens.get(opt_idx + 1) else {
+            continue;
+        };
+        let cmd_tokens = tokenize_tmux_line(value);
+        if cmd_tokens.iter().any(|tok| tok == "toggle") {
+            if let Some(bin) = cmd_tokens.first().filter(|bin| !bin.is_empty()) {
+                return Some(bin.clone());
             }
         }
     }
@@ -633,9 +647,11 @@ fn check_tmux(opts: &DoctorOptions) -> Vec<Check> {
                     ));
                 }
                 if let Some(bin) = extract_tmux_toggle_bin(&text) {
-                    if !binary_exists(bin) {
+                    if !command_exists(&bin) {
                         checks.push(Check::err(
-                            format!("tmux helper references missing binary: {bin}"),
+                            format!(
+                                "tmux helper references missing or non-executable binary: {bin}"
+                            ),
                             "run `mux repair tmux` to refresh the binary path",
                             true,
                         ));
@@ -675,12 +691,20 @@ fn check_tmux(opts: &DoctorOptions) -> Vec<Check> {
         .clone()
         .or_else(|| default_tmux_config_path().ok());
     match &rc_path {
-        Some(path) if path.exists() => match tmux_rc_includes_helper(path) {
-            Ok(true) => checks.push(Check::ok(format!(
+        Some(path) if path.exists() => match tmux_rc_include_status(path) {
+            Ok(TmuxIncludeStatus::Found) => checks.push(Check::ok(format!(
                 "tmux config sources mux helper: {}",
                 path.display()
             ))),
-            Ok(false) => checks.push(Check::err(
+            Ok(TmuxIncludeStatus::UnverifiableRelative(paths)) => checks.push(Check::warn(
+                format!(
+                    "tmux config uses relative source-file include(s): {}",
+                    paths.join(", ")
+                ),
+                "relative tmux source-file paths depend on tmux's working directory and cannot be verified statically; use ~/ or $HOME/ paths if mux is sourced there",
+                false,
+            )),
+            Ok(TmuxIncludeStatus::Missing) => checks.push(Check::err(
                 format!("tmux config does not source mux helper: {}", path.display()),
                 "run `mux repair tmux` to append `source-file`",
                 true,
@@ -973,7 +997,11 @@ fn repair_tmux(opts: &RepairOptions) -> Result<usize> {
         };
         effective_key = key_owned.clone();
         let block = tmux_include_block(&helper_path, key_owned.as_deref());
-        let already_included = rc_path.exists() && tmux_rc_includes_helper(&rc_path).unwrap_or(false);
+        let already_included = rc_path.exists()
+            && matches!(
+                tmux_rc_include_status(&rc_path),
+                Ok(TmuxIncludeStatus::Found | TmuxIncludeStatus::UnverifiableRelative(_))
+            );
         let managed_differs = existing_text
             .as_deref()
             .is_some_and(|text| existing_managed_key.is_some() && !text.contains(block.trim_end()));
@@ -1082,14 +1110,26 @@ mod tests {
     fn extracts_embedded_binary_paths_from_helpers() {
         let rex_lua = render_rex_lua(Some("/opt/custom/mux-session-manager"));
         assert_eq!(
-            extract_configured_lua_bin(&rex_lua),
+            extract_configured_lua_bin(&rex_lua).as_deref(),
             Some("/opt/custom/mux-session-manager")
+        );
+
+        let quoted_rex_lua = render_rex_lua(Some("/opt/my \"bin\"/mux"));
+        assert_eq!(
+            extract_configured_lua_bin(&quoted_rex_lua).as_deref(),
+            Some("/opt/my \"bin\"/mux")
         );
 
         let tmux_conf = render_tmux_conf(true, Some("/opt/custom/mux-session-manager"));
         assert_eq!(
-            extract_tmux_toggle_bin(&tmux_conf),
+            extract_tmux_toggle_bin(&tmux_conf).as_deref(),
             Some("/opt/custom/mux-session-manager")
+        );
+
+        let special_tmux_conf = render_tmux_conf(false, Some("/opt/$PROJECT/a\"b/mux"));
+        assert_eq!(
+            extract_tmux_toggle_bin(&special_tmux_conf).as_deref(),
+            Some("/opt/$PROJECT/a\"b/mux")
         );
     }
 }
