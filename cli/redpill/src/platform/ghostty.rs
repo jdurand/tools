@@ -118,6 +118,10 @@ impl FontController for GhosttyFontController {
         cfg!(target_os = "macos") && is_ghostty() && command_exists("osascript")
     }
 
+    fn supports_unfocused_reset(&self) -> bool {
+        true
+    }
+
     fn apply(&mut self, spec: FontSizeSpec) -> bool {
         if let FontSizeSpec::Delta(0) = spec {
             return true;

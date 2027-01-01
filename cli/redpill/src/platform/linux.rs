@@ -57,6 +57,11 @@ impl SleepInhibitor for SystemdInhibitor {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         if let Ok(child) = cmd.spawn() {
             self.child = Some(child);
             return true;
@@ -161,17 +166,17 @@ impl FocusTracker for XdotoolFocusTracker {
 
     fn active_window_id(&self) -> Option<String> {
         let out = Command::new("xdotool")
-            .args(["getactivewindow", "getwindowname"])
+            .arg("getactivewindow")
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
-        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if name.is_empty() {
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if id.is_empty() {
             None
         } else {
-            Some(name)
+            Some(id)
         }
     }
 }

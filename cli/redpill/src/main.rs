@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use crossterm::{
     cursor,
     event::{
@@ -86,19 +86,28 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn register_signals() -> Arc<AtomicBool> {
-    let stop = Arc::new(AtomicBool::new(false));
+struct SignalFlags {
+    int_or_term: Arc<AtomicBool>,
+    hup: Arc<AtomicBool>,
+}
+
+impl SignalFlags {
+    fn any(&self) -> bool {
+        self.int_or_term.load(Ordering::Relaxed) || self.hup.load(Ordering::Relaxed)
+    }
+}
+
+fn register_signals() -> SignalFlags {
+    let int_or_term = Arc::new(AtomicBool::new(false));
+    let hup = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     {
-        for sig in [
-            signal_hook::consts::SIGINT,
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGHUP,
-        ] {
-            let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
+        for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            let _ = signal_hook::flag::register(sig, Arc::clone(&int_or_term));
         }
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&hup));
     }
-    stop
+    SignalFlags { int_or_term, hup }
 }
 
 fn handle_interactive_key(field: &mut MatrixField, key: KeyEvent) -> bool {
@@ -161,7 +170,7 @@ fn handle_interactive_key(field: &mut MatrixField, key: KeyEvent) -> bool {
     false
 }
 
-fn run_matrix(cfg: &RunConfig, stop: Arc<AtomicBool>) -> Result<()> {
+fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
     if !io::stdout().is_terminal() {
         bail!("stdout is not a terminal");
     }
@@ -171,6 +180,9 @@ fn run_matrix(cfg: &RunConfig, stop: Arc<AtomicBool>) -> Result<()> {
         cfg.duration,
         cfg.invoked.as_str(),
     );
+    if inhibitor.active_adapters().is_empty() {
+        bail!("could not start any sleep inhibitor");
+    }
 
     let mut font_guard = match cfg.font_size {
         Some(spec) => FontSizeGuard::apply(spec),
@@ -184,101 +196,114 @@ fn run_matrix(cfg: &RunConfig, stop: Arc<AtomicBool>) -> Result<()> {
     };
 
     let mut term = TerminalGuard::enter(cfg.lock)?;
-    let (cols, rows) = terminal::size()?;
-
-    let opts = MatrixOptions {
-        color: cfg.color,
-        rainbow: cfg.rainbow,
-        bold: cfg.bold,
-        charset: Charset::resolve(cfg.charset),
-        async_scroll: cfg.async_scroll,
-        speed: cfg.speed,
-        old_style: cfg.old_style,
-        shimmer: cfg.shimmer,
-        message: cfg.message.clone(),
-    };
-
-    let mut field = MatrixField::new(cols, rows, opts);
-    let mut out = BufWriter::new(io::stdout());
-    field.full_clear(&mut out)?;
-
-    let start = Instant::now();
-    let mut next_frame = Instant::now();
     let mut focus_lost = false;
-    let mut signal_exit = false;
+    let mut loop_err: Option<anyhow::Error> = None;
 
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            signal_exit = true;
-            break;
-        }
-        if let Some(dur) = cfg.duration {
-            if start.elapsed() >= dur {
+    let init_result = (|| -> Result<()> {
+        let (cols, rows) = terminal::size()?;
+        let opts = MatrixOptions {
+            color: cfg.color,
+            rainbow: cfg.rainbow,
+            bold: cfg.bold,
+            charset: Charset::resolve(cfg.charset),
+            async_scroll: cfg.async_scroll,
+            speed: cfg.speed,
+            old_style: cfg.old_style,
+            shimmer: cfg.shimmer,
+            message: cfg.message.clone(),
+        };
+
+        let mut field = MatrixField::new(cols, rows, opts);
+        let mut out = BufWriter::new(io::stdout());
+        field.full_clear(&mut out)?;
+
+        let start = Instant::now();
+        let mut next_frame = Instant::now();
+
+        loop {
+            if signals.any() {
                 break;
             }
-        }
-        if let Some(mon) = focus_monitor.as_ref() {
-            if mon.focus_lost() {
-                focus_lost = true;
-                break;
-            }
-        }
-
-        let now = Instant::now();
-        if now >= next_frame {
-            field.step();
-            field.render_diff(&mut out)?;
-            next_frame = now + field.frame_interval();
-        }
-
-        let mut wait = next_frame.saturating_duration_since(Instant::now());
-        if let Some(dur) = cfg.duration {
-            let remaining = dur.saturating_sub(start.elapsed());
-            if remaining < wait {
-                wait = remaining;
-            }
-        }
-        // Cap poll interval so signal and focus checks remain crisp even at -u 10.
-        let poll_dur = wait.min(Duration::from_millis(50));
-
-        if event::poll(poll_dur)? {
-            match event::read()? {
-                Event::Resize(new_cols, new_rows) => {
-                    field.resize(new_cols, new_rows);
-                    field.full_clear(&mut out)?;
+            if let Some(dur) = cfg.duration {
+                if start.elapsed() >= dur {
+                    break;
                 }
-                Event::FocusLost if cfg.lock => {
+            }
+            if !inhibitor.is_alive() {
+                return Err(anyhow!("sleep inhibitor exited unexpectedly"));
+            }
+            if let Some(mon) = focus_monitor.as_ref() {
+                if mon.focus_lost() {
                     focus_lost = true;
                     break;
                 }
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if cfg.screensaver {
-                        break;
-                    }
-                    if handle_interactive_key(&mut field, key) {
-                        break;
-                    }
+            }
+
+            let now = Instant::now();
+            if now >= next_frame {
+                field.step();
+                field.render_diff(&mut out)?;
+                next_frame = now + field.frame_interval();
+            }
+
+            let mut wait = next_frame.saturating_duration_since(Instant::now());
+            if let Some(dur) = cfg.duration {
+                let remaining = dur.saturating_sub(start.elapsed());
+                if remaining < wait {
+                    wait = remaining;
                 }
-                _ => {}
+            }
+            // Cap poll interval so signal and focus checks remain crisp even at -u 10.
+            let poll_dur = wait.min(Duration::from_millis(50));
+
+            if event::poll(poll_dur)? {
+                match event::read()? {
+                    Event::Resize(new_cols, new_rows) => {
+                        field.resize(new_cols, new_rows);
+                        field.full_clear(&mut out)?;
+                        field.render_diff(&mut out)?;
+                    }
+                    Event::FocusLost if cfg.lock => {
+                        focus_lost = true;
+                        break;
+                    }
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if cfg.screensaver {
+                            break;
+                        }
+                        if handle_interactive_key(&mut field, key) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+        Ok(())
+    })();
+
+    if let Err(err) = init_result {
+        loop_err = Some(err);
     }
 
-    // Restore terminal, stop focus monitor, reset font size, and release inhibitor
-    // in the same clean order as matrix-nap before optionally locking the screen.
-    drop(out);
+    // Always restore terminal, stop focus monitor, safely reset font size, and
+    // release the inhibitor before locking — even on SIGHUP or terminal errors.
     term.leave();
     if let Some(mut mon) = focus_monitor.take() {
         mon.stop();
     }
-    font_guard.reset();
+    font_guard.reset_if_safe(focus_lost);
     inhibitor.stop();
 
-    if cfg.lock && (focus_lost || !signal_exit) {
-        trigger_lock();
-    }
+    let lock_res = if cfg.lock { trigger_lock() } else { Ok(()) };
 
-    Ok(())
+    if let Some(err) = loop_err {
+        if let Err(lock_err) = lock_res {
+            eprintln!("{}: {lock_err}", cfg.invoked.as_str());
+        }
+        return Err(err);
+    }
+    lock_res
 }
 
 fn main() -> ExitCode {
@@ -312,10 +337,23 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Run(cfg) => {
-            let stop = register_signals();
+            let signals = register_signals();
             let result = match cfg.mode {
-                RunMode::Matrix => run_matrix(&cfg, stop),
-                RunMode::Powernap => run_powernap(cfg.duration, cfg.invoked.as_str(), stop),
+                RunMode::Matrix => run_matrix(&cfg, &signals),
+                RunMode::Powernap => {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    #[cfg(unix)]
+                    {
+                        for sig in [
+                            signal_hook::consts::SIGINT,
+                            signal_hook::consts::SIGTERM,
+                            signal_hook::consts::SIGHUP,
+                        ] {
+                            let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
+                        }
+                    }
+                    run_powernap(cfg.duration, cfg.invoked.as_str(), stop)
+                }
             };
             update::print_cached_notice();
             match result {

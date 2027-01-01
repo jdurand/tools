@@ -11,6 +11,7 @@ use crossterm::{
 };
 use std::io::{self, Write};
 use std::time::Duration;
+use unicode_width::UnicodeWidthChar;
 
 /// Half-width katakana (U+FF66..=U+FF9D) plus digits 0-9, matching classic
 /// Matrix rain and the original matrix-nap katakana set.
@@ -58,6 +59,8 @@ pub struct Cell {
     pub ch: char,
     pub fg: Option<Color>,
     pub bold: bool,
+    /// Trailing half of a double-width character (must not be overwritten by `render_diff`).
+    pub continuation: bool,
 }
 
 impl Cell {
@@ -65,6 +68,14 @@ impl Cell {
         ch: ' ',
         fg: None,
         bold: false,
+        continuation: false,
+    };
+
+    const CONTINUATION: Self = Self {
+        ch: ' ',
+        fg: None,
+        bold: false,
+        continuation: true,
     };
 }
 
@@ -229,6 +240,8 @@ impl MatrixField {
         let size = cols.saturating_mul(rows);
         self.prev = vec![Cell::BLANK; size];
         self.curr = vec![Cell::BLANK; size];
+        // Recompose immediately so paused frames and banners remain visible after resize.
+        self.compose_frame();
     }
 
     pub fn toggle_async(&mut self) {
@@ -265,7 +278,7 @@ impl MatrixField {
             }
 
             if old_style {
-                step_old_style(col, rows, charset, &mut self.rng);
+                step_old_style(col, rows, charset, shimmer, &mut self.rng);
             } else {
                 step_modern(col, rows, charset, shimmer, &mut self.rng);
             }
@@ -306,7 +319,12 @@ impl MatrixField {
                     (Some(fg), bold)
                 };
 
-                self.curr[y * self.cols + x] = Cell { ch, fg, bold };
+                self.curr[y * self.cols + x] = Cell {
+                    ch,
+                    fg,
+                    bold,
+                    continuation: false,
+                };
             }
         }
 
@@ -355,6 +373,9 @@ impl MatrixField {
                     continue;
                 }
                 self.prev[idx] = cell;
+                if cell.continuation {
+                    continue;
+                }
                 any_written = true;
 
                 queue!(out, cursor::MoveTo(x as u16, y as u16))?;
@@ -399,31 +420,57 @@ impl MatrixField {
 }
 
 fn overlay_message(curr: &mut [Cell], cols: usize, rows: usize, msg: &str, fg: Color) {
-    let chars: Vec<char> = msg.chars().collect();
-    if chars.is_empty() || rows < 3 || cols < 4 {
+    if rows < 3 || cols < 4 {
         return;
     }
-    let visible_len = chars.len().min(cols.saturating_sub(2));
+    let max_width = cols.saturating_sub(2);
+    // Lay out display-width-aware printable glyphs, truncating cleanly before a
+    // wide glyph would overflow `max_width` and ignoring zero-width combining chars.
+    let mut glyphs: Vec<(char, usize)> = Vec::new();
+    let mut total_width = 0usize;
+    for ch in msg.chars() {
+        let w = ch.width().unwrap_or(0);
+        if w == 0 {
+            continue;
+        }
+        if total_width + w > max_width {
+            break;
+        }
+        glyphs.push((ch, w));
+        total_width += w;
+    }
+    if total_width == 0 {
+        return;
+    }
+
     let cy = rows / 2;
-    let cx = cols.saturating_sub(visible_len) / 2;
+    let cx = cols.saturating_sub(total_width) / 2;
 
     // Clear a 1-row / 2-col padding border around the banner so text is crisp.
     let y_start = cy.saturating_sub(1);
     let y_end = (cy + 1).min(rows - 1);
     let x_start = cx.saturating_sub(2);
-    let x_end = (cx + visible_len + 2).min(cols);
+    let x_end = (cx + total_width + 2).min(cols);
     for y in y_start..=y_end {
         for x in x_start..x_end {
             curr[y * cols + x] = Cell::BLANK;
         }
     }
 
-    for (i, &ch) in chars.iter().take(visible_len).enumerate() {
-        curr[cy * cols + cx + i] = Cell {
+    let mut cursor_x = cx;
+    for (ch, w) in glyphs {
+        curr[cy * cols + cursor_x] = Cell {
             ch,
             fg: Some(fg),
             bold: true,
+            continuation: false,
         };
+        for offset in 1..w {
+            if cursor_x + offset < cols {
+                curr[cy * cols + cursor_x + offset] = Cell::CONTINUATION;
+            }
+        }
+        cursor_x += w;
     }
 }
 
@@ -514,7 +561,13 @@ fn step_modern(
     }
 }
 
-fn step_old_style(col: &mut Column, rows: usize, charset: Charset, rng: &mut fastrand::Rng) {
+fn step_old_style(
+    col: &mut Column,
+    rows: usize,
+    charset: Charset,
+    shimmer: ShimmerMode,
+    rng: &mut fastrand::Rng,
+) {
     if rows == 0 {
         return;
     }
@@ -542,6 +595,20 @@ fn step_old_style(col: &mut Column, rows: usize, charset: Charset, rng: &mut fas
     } else {
         col.glyphs[0] = None;
         col.bolds[0] = false;
+    }
+
+    // Apply shimmer mutation to occupied cells in old-style mode as well.
+    let mutate_period = match shimmer {
+        ShimmerMode::Subtle => Some(24),
+        ShimmerMode::Intense => Some(8),
+        ShimmerMode::Off => None,
+    };
+    if let Some(period) = mutate_period {
+        for glyph in &mut col.glyphs {
+            if glyph.is_some() && rng.u8(0..period) == 0 {
+                *glyph = Some(charset.random_char(rng));
+            }
+        }
     }
 
     // In old-style mode, highlight the bottom-most cell of each contiguous run.
@@ -618,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn message_overlay_renders_centered_banner() {
+    fn message_overlay_renders_centered_banner_and_wide_cjk_cells() {
         let mut opts = test_opts();
         opts.message = Some("Wake up, Neo".into());
         let mut field = MatrixField::with_seed(40, 15, opts, 5);
@@ -626,6 +693,25 @@ mod tests {
         let cy = 15 / 2;
         let row_text: String = (0..40).map(|x| field.cells()[cy * 40 + x].ch).collect();
         assert!(row_text.contains("Wake up, Neo"), "row was: {row_text:?}");
+
+        // Wide CJK banner reserves continuation cells so glyphs never overlap.
+        let mut cjk_opts = test_opts();
+        cjk_opts.message = Some("日本語".into());
+        let mut cjk = MatrixField::with_seed(20, 9, cjk_opts, 5);
+        cjk.step();
+        let row = &cjk.cells()[(9 / 2) * 20..(9 / 2 + 1) * 20];
+        let pos = row.iter().position(|c| c.ch == '日').unwrap();
+        assert!(row[pos + 1].continuation);
+        assert_eq!(row[pos + 2].ch, '本');
+        assert!(row[pos + 3].continuation);
+        assert_eq!(row[pos + 4].ch, '語');
+        assert!(row[pos + 5].continuation);
+
+        // Resizing while paused immediately recomposes the banner.
+        cjk.paused = true;
+        cjk.resize(30, 11);
+        let resized_row = &cjk.cells()[(11 / 2) * 30..(11 / 2 + 1) * 30];
+        assert!(resized_row.iter().any(|c| c.ch == '日'));
     }
 
     #[test]

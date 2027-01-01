@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-fn hypr_tag_window(addr: &str, tag: &str) {
+fn hypr_tag_window(addr: &str, tag: &str) -> bool {
     let lua_dispatch =
         format!("hl.dsp.window.tag({{ window = \"address:{addr}\", tag = \"{tag}\" }})");
     let ok = Command::new("hyprctl")
@@ -19,14 +19,17 @@ fn hypr_tag_window(addr: &str, tag: &str) {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if !ok {
-        let _ = Command::new("hyprctl")
-            .args(["dispatch", "tagwindow", tag, &format!("address:{addr}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if ok {
+        return true;
     }
+    Command::new("hyprctl")
+        .args(["dispatch", "tagwindow", tag, &format!("address:{addr}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Extract Hyprland window address if it does not already carry the `noidle` tag.
@@ -45,14 +48,15 @@ pub fn parse_untagged_address(json: &str) -> Option<String> {
     }
 }
 
-/// Extract the active Hyprland window's `class`.
-pub fn parse_active_class(json: &str) -> Option<String> {
+/// Extract the active Hyprland window's unique `address` (preferred over `class`
+/// so two windows of the same terminal app are distinguishable).
+pub fn parse_active_address(json: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(json).ok()?;
-    let class = val.get("class")?.as_str()?.trim();
-    if class.is_empty() {
+    let addr = val.get("address")?.as_str()?.trim();
+    if addr.is_empty() {
         None
     } else {
-        Some(class.to_string())
+        Some(addr.to_string())
     }
 }
 
@@ -115,16 +119,17 @@ impl SleepInhibitor for HyprlandInhibitor {
             return false;
         }
         if let Some(addr) = parse_untagged_address(&String::from_utf8_lossy(&out.stdout)) {
-            hypr_tag_window(&addr, "+noidle");
-            self.win_addr = Some(addr);
-            return true;
+            if hypr_tag_window(&addr, "+noidle") {
+                self.win_addr = Some(addr);
+                return true;
+            }
         }
         false
     }
 
     fn stop(&mut self) {
         if let Some(addr) = self.win_addr.take() {
-            hypr_tag_window(&addr, "-noidle");
+            let _ = hypr_tag_window(&addr, "-noidle");
         }
     }
 }
@@ -164,7 +169,7 @@ impl DisplayController for HyprlandDisplayController {
         }
     }
 
-    fn wake_displays(&self) {
+    fn wake_displays(&self) -> bool {
         let ok = Command::new("hyprctl")
             .args(["dispatch", r#"hl.dsp.dpms({ action = "enable" })"#])
             .stdin(Stdio::null())
@@ -173,14 +178,17 @@ impl DisplayController for HyprlandDisplayController {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if !ok {
-            let _ = Command::new("hyprctl")
-                .args(["dispatch", "dpms", "on"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if ok {
+            return true;
         }
+        Command::new("hyprctl")
+            .args(["dispatch", "dpms", "on"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 
     fn is_asleep(&self) -> Option<bool> {
@@ -214,7 +222,7 @@ impl FocusTracker for HyprlandFocusTracker {
         if !out.status.success() {
             return None;
         }
-        parse_active_class(&String::from_utf8_lossy(&out.stdout))
+        parse_active_address(&String::from_utf8_lossy(&out.stdout))
     }
 }
 
@@ -223,14 +231,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_hypr_address_class_and_monitors() {
+    fn parses_hypr_address_and_monitors() {
         let json =
             r#"{"address": "0x55a1b2c3", "class": "com.mitchellh.ghostty", "tags": ["foo"]}"#;
         assert_eq!(parse_untagged_address(json).as_deref(), Some("0x55a1b2c3"));
-        assert_eq!(
-            parse_active_class(json).as_deref(),
-            Some("com.mitchellh.ghostty")
-        );
+        assert_eq!(parse_active_address(json).as_deref(), Some("0x55a1b2c3"));
 
         let already = r#"{"address": "0x55a1b2c3", "tags": ["noidle"]}"#;
         assert_eq!(parse_untagged_address(already), None);

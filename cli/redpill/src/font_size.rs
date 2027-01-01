@@ -129,6 +129,23 @@ impl FontSizeGuard {
             adapter.reset();
         }
     }
+
+    /// Reset font size unless focus has moved away and the active adapter only
+    /// supports global keystroke resets (which would zoom the newly focused app).
+    pub fn reset_if_safe(&mut self, focus_lost: bool) {
+        if focus_lost {
+            if let Some(adapter) = self.active.as_ref() {
+                if !adapter.supports_unfocused_reset() {
+                    self.active = None;
+                    eprintln!(
+                        "redpill: skipping global font-size reset after focus loss to avoid zooming the newly focused window"
+                    );
+                    return;
+                }
+            }
+        }
+        self.reset();
+    }
 }
 
 impl Drop for FontSizeGuard {

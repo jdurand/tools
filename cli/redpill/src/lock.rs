@@ -4,17 +4,19 @@ use crate::platform::{
     focus_tracker_adapters, lock_with_adapters, screen_locker_adapters, select_focus_tracker,
     FocusTracker,
 };
+use anyhow::{bail, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 /// Lock the screen immediately using the first available platform locker.
-pub fn trigger_lock() {
+pub fn trigger_lock() -> Result<()> {
     let lockers = screen_locker_adapters();
     if !lock_with_adapters(&lockers) {
-        eprintln!("redpill: lock requested but no locker succeeded.");
+        bail!("lock requested but no locker succeeded");
     }
+    Ok(())
 }
 
 /// Polls the OS frontmost window via the platform `FocusTracker` adapter and

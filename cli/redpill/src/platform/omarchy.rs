@@ -109,22 +109,29 @@ impl DisplayController for OmarchyDisplayController {
         bail!("omarchy-brightness-display off failed or unavailable")
     }
 
-    fn wake_displays(&self) {
+    fn wake_displays(&self) -> bool {
         if command_exists("omarchy-system-wake") {
-            let _ = Command::new("omarchy-system-wake")
+            let ok = Command::new("omarchy-system-wake")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
-            return;
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return true;
+            }
         }
+        let mut woke = false;
         if command_exists("omarchy-brightness-display") {
-            let _ = Command::new("omarchy-brightness-display")
+            woke = Command::new("omarchy-brightness-display")
                 .arg("on")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
         }
         if command_exists("omarchy-brightness-keyboard") {
             let _ = Command::new("omarchy-brightness-keyboard")
@@ -134,6 +141,7 @@ impl DisplayController for OmarchyDisplayController {
                 .stderr(Stdio::null())
                 .status();
         }
+        woke
     }
 
     fn is_asleep(&self) -> Option<bool> {

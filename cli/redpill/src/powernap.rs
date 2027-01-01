@@ -6,7 +6,7 @@
 
 use crate::inhibitor::{InhibitMode, InhibitorGuard};
 use crate::platform::{display_controller_chain, DisplayChain};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -66,6 +66,10 @@ pub fn run_powernap_with(
     displays: &DisplayChain,
     launch_delay: Duration,
 ) -> Result<()> {
+    if inhibitor.active_adapters().is_empty() {
+        bail!("could not start any sleep inhibitor; refusing to turn off displays");
+    }
+
     // Brief pause so the Enter key release from launching doesn't immediately
     // wake the display (e.g. via Hyprland key_press_enables_dpms).
     if !sleep_interruptible(launch_delay, &stop) {
@@ -81,7 +85,7 @@ pub fn run_powernap_with(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if displays.is_asleep() {
+        if displays.is_asleep() == Some(true) {
             saw_asleep = true;
             break;
         }
@@ -103,8 +107,12 @@ pub fn run_powernap_with(
         if !inhibitor.is_alive() {
             break;
         }
-        if saw_asleep && !displays.is_asleep() {
-            break;
+        // Keep polling even if the initial 2s window missed the transition, and
+        // treat `None` (transient query error) as unknown rather than awake.
+        match displays.is_asleep() {
+            Some(true) => saw_asleep = true,
+            Some(false) if saw_asleep => break,
+            Some(false) | None => {}
         }
         if !sleep_interruptible(Duration::from_millis(250), &stop) {
             break;
@@ -131,13 +139,15 @@ mod tests {
         fn stop(&mut self) {}
     }
 
-    struct FakeDisplay {
-        polls: AtomicUsize,
-        woke: AtomicBool,
+    struct SequenceDisplay {
+        states: Vec<Option<bool>>,
+        idx: AtomicUsize,
+        woke: Arc<AtomicBool>,
     }
-    impl DisplayController for FakeDisplay {
+
+    impl DisplayController for SequenceDisplay {
         fn name(&self) -> &'static str {
-            "fake-display"
+            "seq-display"
         }
         fn is_available(&self) -> bool {
             true
@@ -145,18 +155,18 @@ mod tests {
         fn sleep_displays(&self) -> Result<()> {
             Ok(())
         }
-        fn wake_displays(&self) {
+        fn wake_displays(&self) -> bool {
             self.woke.store(true, Ordering::SeqCst);
+            true
         }
         fn is_asleep(&self) -> Option<bool> {
-            // Reports asleep on first check, then wakes on the second check.
-            let n = self.polls.fetch_add(1, Ordering::SeqCst);
-            Some(n == 0)
+            let n = self.idx.fetch_add(1, Ordering::SeqCst);
+            self.states.get(n).copied().unwrap_or(Some(false))
         }
     }
 
     #[test]
-    fn powernap_exits_and_wakes_when_display_wakes() {
+    fn powernap_ignores_transient_unknown_and_exits_on_wake() {
         let stop = Arc::new(AtomicBool::new(false));
         let inhibitor = InhibitorGuard::start_with_adapters(
             vec![Box::new(FakeInhibitor)],
@@ -165,37 +175,31 @@ mod tests {
             "test",
         );
         let woke = Arc::new(AtomicBool::new(false));
-        let woke_ref = Arc::clone(&woke);
-
-        struct SharedDisplay(FakeDisplay, Arc<AtomicBool>);
-        impl DisplayController for SharedDisplay {
-            fn name(&self) -> &'static str {
-                self.0.name()
-            }
-            fn is_available(&self) -> bool {
-                true
-            }
-            fn sleep_displays(&self) -> Result<()> {
-                self.0.sleep_displays()
-            }
-            fn wake_displays(&self) {
-                self.0.wake_displays();
-                self.1.store(true, Ordering::SeqCst);
-            }
-            fn is_asleep(&self) -> Option<bool> {
-                self.0.is_asleep()
-            }
-        }
-
-        let chain = DisplayChain::new(vec![Box::new(SharedDisplay(
-            FakeDisplay {
-                polls: AtomicUsize::new(0),
-                woke: AtomicBool::new(false),
-            },
-            woke_ref,
-        ))]);
+        // Asleep -> transient None (must NOT wake) -> still asleep -> awake!
+        let chain = DisplayChain::new(vec![Box::new(SequenceDisplay {
+            states: vec![Some(true), None, Some(true), Some(false)],
+            idx: AtomicUsize::new(0),
+            woke: Arc::clone(&woke),
+        })]);
 
         run_powernap_with(None, stop, inhibitor, &chain, Duration::ZERO).unwrap();
         assert!(woke.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn powernap_rejects_empty_inhibitor() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let inhibitor =
+            InhibitorGuard::start_with_adapters(vec![], InhibitMode::SystemOnly, None, "test");
+        let woke = Arc::new(AtomicBool::new(false));
+        let chain = DisplayChain::new(vec![Box::new(SequenceDisplay {
+            states: vec![Some(true)],
+            idx: AtomicUsize::new(0),
+            woke: Arc::clone(&woke),
+        })]);
+
+        let err = run_powernap_with(None, stop, inhibitor, &chain, Duration::ZERO);
+        assert!(err.is_err());
+        assert!(!woke.load(Ordering::SeqCst));
     }
 }

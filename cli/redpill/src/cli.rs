@@ -443,6 +443,9 @@ pub fn parse_cli_with_default_color(
     };
 
     let mode = if forced_powernap || raw.blank {
+        if raw.lock {
+            return Err("--lock is not supported in powernap/--blank mode".into());
+        }
         RunMode::Powernap
     } else {
         RunMode::Matrix
@@ -613,5 +616,18 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(cfg.shimmer, ShimmerMode::Off);
+    }
+
+    #[test]
+    fn rejects_lock_in_powernap_mode() {
+        assert!(
+            parse_cli_with_default_color(&args(&["powernap", "--lock"]), MatrixColor::Cyan)
+                .is_err()
+        );
+        assert!(parse_cli_with_default_color(
+            &args(&["redpill", "--blank", "--lock"]),
+            MatrixColor::Cyan
+        )
+        .is_err());
     }
 }

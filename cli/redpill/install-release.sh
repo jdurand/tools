@@ -221,6 +221,9 @@ install_one() {
 install_alias() {
   name=$1
   dest=$PREFIX/$name
+  if [ -d "$dest" ]; then
+    die "$dest is a directory (or symlink to a directory). Nothing was installed"
+  fi
   if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$BINARY" ]; then
     return 0
   fi

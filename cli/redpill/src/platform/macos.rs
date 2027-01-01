@@ -60,6 +60,11 @@ impl SleepInhibitor for CaffeinateInhibitor {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         if let Ok(child) = cmd.spawn() {
             self.child = Some(child);
             return true;
@@ -115,15 +120,21 @@ impl DisplayController for MacDisplayController {
         Ok(())
     }
 
-    fn wake_displays(&self) {
-        if Self::display_is_asleep() && command_exists("caffeinate") {
-            let _ = Command::new("caffeinate")
+    fn wake_displays(&self) -> bool {
+        if !Self::display_is_asleep() {
+            return true;
+        }
+        if command_exists("caffeinate") {
+            return Command::new("caffeinate")
                 .args(["-u", "-t", "1"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
         }
+        false
     }
 
     fn is_asleep(&self) -> Option<bool> {

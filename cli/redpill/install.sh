@@ -53,8 +53,8 @@ fi
 
 for alias in matrix-nap powernap; do
   link="$PREFIX/$alias"
-  if [ -d "$link" ] && [ ! -L "$link" ]; then
-    echo "error: $link is a directory. Nothing was installed" >&2
+  if [ -d "$link" ]; then
+    echo "error: $link is a directory (or symlink to a directory). Nothing was installed" >&2
     exit 1
   fi
   if [ -L "$link" ] && [ "$(readlink "$link")" = "$BIN_NAME" ]; then

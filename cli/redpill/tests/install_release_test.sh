@@ -37,12 +37,18 @@ else
 fi
 printf '%s  %s\n' "$digest" "$archive" > "$WORKDIR/SHA256SUMS"
 
-python3 - "$WORKDIR" "$archive" <<'PY' &
-import json, os, sys
+cat <<'PY' > "$WORKDIR/server.py"
+import json, os, socketserver, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 root, archive = sys.argv[1], sys.argv[2]
 port_file = os.path.join(root, "port")
+
+class FastHTTPServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -73,10 +79,13 @@ class H(BaseHTTPRequestHandler):
         self.send_response(404)
         self.end_headers()
 
-httpd = HTTPServer(("127.0.0.1", 0), H)
-open(port_file, "w").write(str(httpd.server_address[1]))
+httpd = FastHTTPServer(("127.0.0.1", 0), H)
+with open(port_file, "w") as fh:
+    fh.write(str(httpd.server_address[1]))
+    fh.flush()
 httpd.serve_forever()
 PY
+python3 "$WORKDIR/server.py" "$WORKDIR" "$archive" &
 server_pid=$!
 
 i=0
@@ -99,5 +108,16 @@ test "$(readlink "$WORKDIR/prefix/powernap")" = "redpill"
 "$WORKDIR/prefix/redpill" --version | grep -q "redpill"
 "$WORKDIR/prefix/matrix-nap" --help | grep -q "matrix-nap —"
 "$WORKDIR/prefix/powernap" --help | grep -q "powernap —"
+
+# Reject symlink-to-directory alias destination.
+mkdir -p "$WORKDIR/badprefix/some-dir"
+ln -s "$WORKDIR/badprefix/some-dir" "$WORKDIR/badprefix/matrix-nap"
+if PREFIX="$WORKDIR/badprefix" \
+   REDPILL_GITHUB_API="http://127.0.0.1:$port" \
+   REDPILL_GITHUB_DOWNLOAD="http://127.0.0.1:$port/download" \
+   sh "$ROOT/install-release.sh" >/dev/null 2>&1; then
+  echo "FAIL: expected symlink-to-directory alias destination to fail" >&2
+  exit 1
+fi
 
 echo "redpill install-release.sh test passed"

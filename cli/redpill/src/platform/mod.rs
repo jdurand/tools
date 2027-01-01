@@ -10,6 +10,7 @@ pub mod omarchy;
 use crate::font_size::FontSizeSpec;
 use anyhow::{bail, Result};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +36,7 @@ pub trait DisplayController: Send + Sync {
     fn name(&self) -> &'static str;
     fn is_available(&self) -> bool;
     fn sleep_displays(&self) -> Result<()>;
-    fn wake_displays(&self);
+    fn wake_displays(&self) -> bool;
     fn is_asleep(&self) -> Option<bool> {
         None
     }
@@ -59,6 +60,11 @@ pub trait FocusTracker: Send + Sync {
 pub trait FontController: Send {
     fn name(&self) -> &'static str;
     fn is_available(&self) -> bool;
+    /// Whether `reset()` addresses the originating terminal by identity and is
+    /// safe to call after focus has moved to another window.
+    fn supports_unfocused_reset(&self) -> bool {
+        false
+    }
     fn apply(&mut self, spec: FontSizeSpec) -> bool;
     fn reset(&mut self);
 }
@@ -120,16 +126,23 @@ impl Drop for CompositeInhibitor {
 /// chain of platform display adapters (e.g. Omarchy + Hyprland on Linux).
 pub struct DisplayChain {
     adapters: Vec<Box<dyn DisplayController>>,
+    last_slept: Mutex<Option<usize>>,
 }
 
 impl DisplayChain {
     pub fn new(adapters: Vec<Box<dyn DisplayController>>) -> Self {
-        Self { adapters }
+        Self {
+            adapters,
+            last_slept: Mutex::new(None),
+        }
     }
 
     pub fn sleep_displays(&self) -> Result<()> {
-        for adapter in &self.adapters {
+        for (idx, adapter) in self.adapters.iter().enumerate() {
             if adapter.is_available() && adapter.sleep_displays().is_ok() {
+                if let Ok(mut guard) = self.last_slept.lock() {
+                    *guard = Some(idx);
+                }
                 return Ok(());
             }
         }
@@ -137,23 +150,35 @@ impl DisplayChain {
     }
 
     pub fn wake_displays(&self) {
-        for adapter in &self.adapters {
-            if adapter.is_available() {
-                adapter.wake_displays();
+        let preferred = self.last_slept.lock().ok().and_then(|mut g| g.take());
+        if let Some(idx) = preferred {
+            if let Some(adapter) = self.adapters.get(idx) {
+                if adapter.is_available() && adapter.wake_displays() {
+                    return;
+                }
+            }
+        }
+        for (idx, adapter) in self.adapters.iter().enumerate() {
+            if Some(idx) == preferred {
+                continue;
+            }
+            if adapter.is_available() && adapter.wake_displays() {
                 return;
             }
         }
     }
 
-    pub fn is_asleep(&self) -> bool {
+    /// Returns `Some(true)` if asleep, `Some(false)` if awake, or `None` if no
+    /// adapter could determine the current display state.
+    pub fn is_asleep(&self) -> Option<bool> {
         for adapter in &self.adapters {
             if adapter.is_available() {
                 if let Some(asleep) = adapter.is_asleep() {
-                    return asleep;
+                    return Some(asleep);
                 }
             }
         }
-        false
+        None
     }
 }
 
@@ -370,11 +395,12 @@ mod tests {
             }
             Ok(())
         }
-        fn wake_displays(&self) {
+        fn wake_displays(&self) -> bool {
             self.events
                 .lock()
                 .unwrap()
                 .push(format!("wake:{}", self.name));
+            true
         }
         fn is_asleep(&self) -> Option<bool> {
             self.asleep
@@ -382,14 +408,14 @@ mod tests {
     }
 
     #[test]
-    fn display_chain_falls_back_cleanly_for_sleep_and_query() {
+    fn display_chain_falls_back_cleanly_for_sleep_wake_and_query() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let chain = DisplayChain::new(vec![
             Box::new(MockDisplay {
                 name: "omarchy",
                 available: true,
                 asleep: None, // Omarchy delegates sleep query to Hyprland
-                fail_sleep: false,
+                fail_sleep: true,
                 events: Arc::clone(&events),
             }),
             Box::new(MockDisplay {
@@ -402,12 +428,13 @@ mod tests {
         ]);
 
         chain.sleep_displays().unwrap();
-        assert!(chain.is_asleep());
+        assert_eq!(chain.is_asleep(), Some(true));
         chain.wake_displays();
 
+        // Wake targets the backend that actually slept the displays (hyprland).
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["sleep:omarchy", "wake:omarchy"]
+            vec!["sleep:omarchy", "sleep:hyprland", "wake:hyprland"]
         );
     }
 }
