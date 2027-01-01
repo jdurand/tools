@@ -6,6 +6,7 @@ pub mod hyprland;
 pub mod linux;
 pub mod macos;
 pub mod omarchy;
+pub mod rex;
 
 use crate::font_size::FontSizeSpec;
 use anyhow::{bail, Result};
@@ -252,11 +253,15 @@ pub fn focus_tracker_adapters() -> Vec<Box<dyn FocusTracker>> {
 pub fn font_controller_adapters() -> Vec<Box<dyn FontController>> {
     if cfg!(target_os = "macos") {
         vec![
+            Box::new(rex::RexFontController::new()),
             Box::new(ghostty::GhosttyFontController::new()),
             Box::new(macos::MacKeystrokeFontController::new()),
         ]
     } else {
-        vec![Box::new(linux::WaylandWtypeFontController::new())]
+        vec![
+            Box::new(rex::RexFontController::new()),
+            Box::new(linux::WaylandWtypeFontController::new()),
+        ]
     }
 }
 

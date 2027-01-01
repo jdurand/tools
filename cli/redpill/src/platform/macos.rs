@@ -173,11 +173,14 @@ const LOGIN_FRAMEWORK_PATH: &str =
     "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
 
 #[cfg(target_os = "macos")]
-fn resolve_sac_lock_symbol() -> Option<(*mut libc::c_void, extern "C" fn())> {
+type SacLockFn = unsafe extern "C" fn() -> libc::c_int;
+
+#[cfg(target_os = "macos")]
+fn resolve_sac_lock_symbol() -> Option<(*mut libc::c_void, SacLockFn)> {
     use std::ffi::CString;
     let path = CString::new(LOGIN_FRAMEWORK_PATH).ok()?;
     let sym_name = CString::new("SACLockScreenImmediate").ok()?;
-    // SAFETY: `dlopen` and `dlsym` resolve Apple's `void SACLockScreenImmediate(void)`
+    // SAFETY: `dlopen` and `dlsym` resolve Apple's `int SACLockScreenImmediate(void)`
     // symbol from the dyld shared cache without requiring Accessibility permissions.
     unsafe {
         let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
@@ -189,7 +192,7 @@ fn resolve_sac_lock_symbol() -> Option<(*mut libc::c_void, extern "C" fn())> {
             libc::dlclose(handle);
             return None;
         }
-        let func: extern "C" fn() = std::mem::transmute(sym);
+        let func: SacLockFn = std::mem::transmute(sym);
         Some((handle, func))
     }
 }
@@ -199,12 +202,13 @@ fn lock_via_login_framework() -> bool {
     let Some((handle, lock_fn)) = resolve_sac_lock_symbol() else {
         return false;
     };
-    lock_fn();
+    // SAFETY: `lock_fn` is valid while `handle` remains open; returns 0 on success.
+    let status = unsafe { lock_fn() };
     // SAFETY: `handle` was returned by `dlopen` in `resolve_sac_lock_symbol`.
     unsafe {
         libc::dlclose(handle);
     }
-    true
+    status == 0
 }
 
 #[cfg(not(target_os = "macos"))]
