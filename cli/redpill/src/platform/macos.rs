@@ -146,6 +146,50 @@ impl DisplayController for MacDisplayController {
 
 pub struct MacScreenLocker;
 
+#[cfg(target_os = "macos")]
+const LOGIN_FRAMEWORK_PATH: &str =
+    "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+
+#[cfg(target_os = "macos")]
+fn resolve_sac_lock_symbol() -> Option<(*mut libc::c_void, extern "C" fn())> {
+    use std::ffi::CString;
+    let path = CString::new(LOGIN_FRAMEWORK_PATH).ok()?;
+    let sym_name = CString::new("SACLockScreenImmediate").ok()?;
+    // SAFETY: `dlopen` and `dlsym` resolve Apple's `void SACLockScreenImmediate(void)`
+    // symbol from the dyld shared cache without requiring Accessibility permissions.
+    unsafe {
+        let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
+        if handle.is_null() {
+            return None;
+        }
+        let sym = libc::dlsym(handle, sym_name.as_ptr());
+        if sym.is_null() {
+            libc::dlclose(handle);
+            return None;
+        }
+        let func: extern "C" fn() = std::mem::transmute(sym);
+        Some((handle, func))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn lock_via_login_framework() -> bool {
+    let Some((handle, lock_fn)) = resolve_sac_lock_symbol() else {
+        return false;
+    };
+    lock_fn();
+    // SAFETY: `handle` was returned by `dlopen` in `resolve_sac_lock_symbol`.
+    unsafe {
+        libc::dlclose(handle);
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lock_via_login_framework() -> bool {
+    false
+}
+
 impl ScreenLocker for MacScreenLocker {
     fn name(&self) -> &'static str {
         "macos-lock"
@@ -156,7 +200,12 @@ impl ScreenLocker for MacScreenLocker {
     }
 
     fn lock(&self) -> bool {
-        // Direct lock via Ctrl+Cmd+Q (skips screensaver).
+        // 1. Native instant lock via Apple's login.framework (works without
+        //    macOS Accessibility permissions in Rex, Ghostty, Kitty, tmux, etc.).
+        if lock_via_login_framework() {
+            return true;
+        }
+        // 2. Fallback: Ctrl+Cmd+Q via System Events (requires Accessibility permission).
         let ok = Command::new("osascript")
             .args([
                 "-e",
@@ -171,6 +220,7 @@ impl ScreenLocker for MacScreenLocker {
         if ok {
             return true;
         }
+        // 3. Legacy macOS fallback: CGSession.
         let cgsession = Path::new(
             "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
         );
@@ -286,5 +336,21 @@ impl FontController for MacKeystrokeFontController {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_native_sac_lock_symbol() {
+        let resolved = resolve_sac_lock_symbol();
+        assert!(resolved.is_some(), "expected SACLockScreenImmediate symbol");
+        if let Some((handle, _)) = resolved {
+            unsafe {
+                libc::dlclose(handle);
+            }
+        }
     }
 }
