@@ -1,9 +1,9 @@
-# Opens and updates the rolling mux release PR. When that PR is merged,
-# release-please tags mux-vX.Y.Z and creates a draft GitHub Release. The tag is
-# pushed with GITHUB_TOKEN, so it does not start release-cli.yml on its own;
-# this workflow calls that reusable workflow with the new tag. The build
-# uploads assets to the draft, then publishes it so install and update never
-# see a release without the four archives and SHA256SUMS.
+# Opens and updates rolling release PRs for CLI tools under cli/. When a
+# release PR is merged, release-please tags <tool>-vX.Y.Z and creates a draft
+# GitHub Release. The tag is pushed with GITHUB_TOKEN, so it does not start
+# release-cli.yml on its own; this workflow calls that reusable workflow with
+# the new tag. The build uploads assets to the draft, then publishes it so
+# install and update never see a release without the four archives and SHA256SUMS.
 #
 # Repo setting required: Settings → Actions → General →
 # "Allow GitHub Actions to create and approve pull requests".
@@ -20,12 +20,14 @@ permissions:
 
 jobs:
   release-please:
-    name: Open or tag the mux release
+    name: Open or tag CLI releases
     runs-on: ubuntu-latest
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
-      release_created: ${{ steps.release.outputs['cli/mux--release_created'] }}
-      tag_name: ${{ steps.release.outputs['cli/mux--tag_name'] }}
+      mux_release_created: ${{ steps.release.outputs['cli/mux--release_created'] }}
+      mux_tag_name: ${{ steps.release.outputs['cli/mux--tag_name'] }}
+      redpill_release_created: ${{ steps.release.outputs['cli/redpill--release_created'] }}
+      redpill_tag_name: ${{ steps.release.outputs['cli/redpill--tag_name'] }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,7 +35,9 @@ jobs:
       - name: Refuse an automatic major bump before tagging
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cli/mux/scripts/guard-major-release.sh
+        run: |
+          cli/mux/scripts/guard-major-release.sh
+          PACKAGE_PATH=cli/redpill COMPONENT=redpill TAG_PREFIX=redpill-v cli/mux/scripts/guard-major-release.sh
       - uses: googleapis/release-please-action@v5
         id: release
         with:
@@ -44,15 +48,28 @@ jobs:
       - name: Refuse a tagged or newly opened major bump
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.release.outputs['cli/mux--tag_name'] }}
-        run: cli/mux/scripts/guard-major-release.sh
+          MUX_RELEASE_TAG: ${{ steps.release.outputs['cli/mux--tag_name'] }}
+          REDPILL_RELEASE_TAG: ${{ steps.release.outputs['cli/redpill--tag_name'] }}
+        run: |
+          RELEASE_TAG="$MUX_RELEASE_TAG" cli/mux/scripts/guard-major-release.sh
+          PACKAGE_PATH=cli/redpill COMPONENT=redpill TAG_PREFIX=redpill-v RELEASE_TAG="$REDPILL_RELEASE_TAG" cli/mux/scripts/guard-major-release.sh
 
-  build:
+  build-mux:
     name: Build and attach mux binaries
     needs: release-please
-    if: ${{ needs.release-please.outputs.releases_created == 'true' || needs.release-please.outputs.release_created == 'true' }}
+    if: ${{ needs.release-please.outputs.mux_release_created == 'true' }}
     permissions:
       contents: write
     uses: ./.github/workflows/release-cli.yml
     with:
-      tag: ${{ needs.release-please.outputs.tag_name }}
+      tag: ${{ needs.release-please.outputs.mux_tag_name }}
+
+  build-redpill:
+    name: Build and attach redpill binaries
+    needs: release-please
+    if: ${{ needs.release-please.outputs.redpill_release_created == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-cli.yml
+    with:
+      tag: ${{ needs.release-please.outputs.redpill_tag_name }}

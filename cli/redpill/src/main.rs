@@ -1,0 +1,324 @@
+use anyhow::{bail, Result};
+use crossterm::{
+    cursor,
+    event::{
+        self, DisableFocusChange, EnableFocusChange, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
+    execute,
+    style::{Attribute, SetAttribute},
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use redpill::{
+    cli::{parse_cli, BoldMode, CliAction, RunConfig, RunMode},
+    font_size::FontSizeGuard,
+    inhibitor::{InhibitMode, InhibitorGuard},
+    lock::{trigger_lock, FocusMonitor},
+    matrix::{Charset, MatrixField, MatrixOptions},
+    powernap::run_powernap,
+    theme::MatrixColor,
+    update,
+};
+use std::io::{self, BufWriter, IsTerminal};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct TerminalGuard {
+    focus_events: bool,
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn enter(focus_events: bool) -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        let res = if focus_events {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                cursor::Hide,
+                EnableFocusChange
+            )
+        } else {
+            execute!(stdout, EnterAlternateScreen, cursor::Hide)
+        };
+        if let Err(e) = res {
+            let _ = terminal::disable_raw_mode();
+            return Err(e);
+        }
+        Ok(Self {
+            focus_events,
+            active: true,
+        })
+    }
+
+    fn leave(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut stdout = io::stdout();
+        if self.focus_events {
+            let _ = execute!(
+                stdout,
+                SetAttribute(Attribute::Reset),
+                DisableFocusChange,
+                cursor::Show,
+                LeaveAlternateScreen
+            );
+        } else {
+            let _ = execute!(
+                stdout,
+                SetAttribute(Attribute::Reset),
+                cursor::Show,
+                LeaveAlternateScreen
+            );
+        }
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+fn register_signals() -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        for sig in [
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGHUP,
+        ] {
+            let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
+        }
+    }
+    stop
+}
+
+fn handle_interactive_key(field: &mut MatrixField, key: KeyEvent) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        return true;
+    }
+    match key.code {
+        KeyCode::Char('q' | 'Q') | KeyCode::Esc => return true,
+        KeyCode::Char(d @ '0'..='9') => {
+            field.opts.speed = (d as u8) - b'0';
+        }
+        KeyCode::Char('a') => field.toggle_async(),
+        KeyCode::Char('b') => field.opts.bold = BoldMode::Occasional,
+        KeyCode::Char('B') => field.opts.bold = BoldMode::All,
+        KeyCode::Char('n') => field.opts.bold = BoldMode::None,
+        KeyCode::Char('k') => field.opts.changes = !field.opts.changes,
+        KeyCode::Char('r') => field.opts.rainbow = !field.opts.rainbow,
+        KeyCode::Char('!') => {
+            field.opts.rainbow = false;
+            field.opts.color = MatrixColor::Red;
+        }
+        KeyCode::Char('@') => {
+            field.opts.rainbow = false;
+            field.opts.color = MatrixColor::Green;
+        }
+        KeyCode::Char('#') => {
+            field.opts.rainbow = false;
+            field.opts.color = MatrixColor::Yellow;
+        }
+        KeyCode::Char('$') => {
+            field.opts.rainbow = false;
+            field.opts.color = MatrixColor::Blue;
+        }
+        KeyCode::Char('%') => {
+            field.opts.rainbow = false;
+            field.opts.color = MatrixColor::Magenta;
+        }
+        KeyCode::Char('^') => {
+            field.opts.rainbow = false;
+            field.opts.color = MatrixColor::Cyan;
+        }
+        KeyCode::Char('&') => {
+            field.opts.rainbow = false;
+            field.opts.color = MatrixColor::White;
+        }
+        KeyCode::Char(')') => {
+            field.opts.rainbow = false;
+            field.opts.color = MatrixColor::Black;
+        }
+        KeyCode::Char('p' | 'P' | ' ') => field.paused = !field.paused,
+        _ => {}
+    }
+    false
+}
+
+fn run_matrix(cfg: &RunConfig, stop: Arc<AtomicBool>) -> Result<()> {
+    if !io::stdout().is_terminal() {
+        bail!("stdout is not a terminal");
+    }
+
+    let mut inhibitor = InhibitorGuard::start(
+        InhibitMode::DisplayAndSystem,
+        cfg.duration,
+        cfg.invoked.as_str(),
+    );
+
+    let mut font_guard = match cfg.font_size {
+        Some(spec) => FontSizeGuard::apply(spec),
+        None => FontSizeGuard::none(),
+    };
+
+    let mut focus_monitor = if cfg.lock {
+        Some(FocusMonitor::start())
+    } else {
+        None
+    };
+
+    let mut term = TerminalGuard::enter(cfg.lock)?;
+    let (cols, rows) = terminal::size()?;
+
+    let opts = MatrixOptions {
+        color: cfg.color,
+        rainbow: cfg.rainbow,
+        bold: cfg.bold,
+        charset: Charset::resolve(cfg.charset),
+        async_scroll: cfg.async_scroll,
+        speed: cfg.speed,
+        old_style: cfg.old_style,
+        changes: cfg.changes,
+        message: cfg.message.clone(),
+    };
+
+    let mut field = MatrixField::new(cols, rows, opts);
+    let mut out = BufWriter::new(io::stdout());
+    field.full_clear(&mut out)?;
+
+    let start = Instant::now();
+    let mut next_frame = Instant::now();
+    let mut focus_lost = false;
+    let mut signal_exit = false;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            signal_exit = true;
+            break;
+        }
+        if let Some(dur) = cfg.duration {
+            if start.elapsed() >= dur {
+                break;
+            }
+        }
+        if let Some(mon) = focus_monitor.as_ref() {
+            if mon.focus_lost() {
+                focus_lost = true;
+                break;
+            }
+        }
+
+        let now = Instant::now();
+        if now >= next_frame {
+            field.step();
+            field.render_diff(&mut out)?;
+            next_frame = now + field.frame_interval();
+        }
+
+        let mut wait = next_frame.saturating_duration_since(Instant::now());
+        if let Some(dur) = cfg.duration {
+            let remaining = dur.saturating_sub(start.elapsed());
+            if remaining < wait {
+                wait = remaining;
+            }
+        }
+        // Cap poll interval so signal and focus checks remain crisp even at -u 10.
+        let poll_dur = wait.min(Duration::from_millis(50));
+
+        if event::poll(poll_dur)? {
+            match event::read()? {
+                Event::Resize(new_cols, new_rows) => {
+                    field.resize(new_cols, new_rows);
+                    field.full_clear(&mut out)?;
+                }
+                Event::FocusLost if cfg.lock => {
+                    focus_lost = true;
+                    break;
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if cfg.screensaver {
+                        break;
+                    }
+                    if handle_interactive_key(&mut field, key) {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Restore terminal, stop focus monitor, reset font size, and release inhibitor
+    // in the same clean order as matrix-nap before optionally locking the screen.
+    drop(out);
+    term.leave();
+    if let Some(mut mon) = focus_monitor.take() {
+        mon.stop();
+    }
+    font_guard.reset();
+    inhibitor.stop();
+
+    if cfg.lock && (focus_lost || !signal_exit) {
+        trigger_lock();
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().collect();
+
+    if let Some(res) = update::parse_update(&argv) {
+        return match res {
+            Ok(update::UpdateCommand::Help) => {
+                println!("{}", update::help_text());
+                ExitCode::SUCCESS
+            }
+            Ok(update::UpdateCommand::Run(req)) => ExitCode::from(update::run_update(req) as u8),
+            Err(msg) => {
+                eprintln!("{}: {msg}", update::invoked_name());
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    let action = match parse_cli(&argv) {
+        Ok(action) => action,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match action {
+        CliAction::Help(text) | CliAction::Version(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        CliAction::Run(cfg) => {
+            let stop = register_signals();
+            let result = match cfg.mode {
+                RunMode::Matrix => run_matrix(&cfg, stop),
+                RunMode::Powernap => run_powernap(cfg.duration, cfg.invoked.as_str(), stop),
+            };
+            update::print_cached_notice();
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{}: {err}", cfg.invoked.as_str());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}

@@ -50,8 +50,18 @@ upload_names = [
     for step in macos["steps"]
     if step.get("uses", "").startswith("actions/upload-artifact")
 ]
-if upload_names != ["mux-aarch64-apple-darwin", "mux-x86_64-apple-darwin"]:
+expected_uploads = [
+    "${{ needs.verify.outputs.tool }}-aarch64-apple-darwin",
+    "${{ needs.verify.outputs.tool }}-x86_64-apple-darwin",
+]
+if upload_names != expected_uploads:
     fail(f"unexpected macOS artifact names: {upload_names}")
+
+on_release = release.get("on") or release.get(True)
+tags = on_release.get("push", {}).get("tags", [])
+for expected_tag in ("mux-v*", "redpill-v*"):
+    if expected_tag not in tags:
+        fail(f"release-cli.yml missing push tag pattern {expected_tag!r}: {tags}")
 
 pack = next(step for step in macos["steps"] if step.get("name") == "Build and pack Darwin archives")
 script = pack["run"]

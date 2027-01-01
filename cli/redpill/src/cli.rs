@@ -1,0 +1,543 @@
+//! Command-line parsing, duration parsing, and invocation-mode resolution.
+
+use crate::font_size::{parse_font_size, FontSizeSpec};
+use crate::theme::{default_theme_color, MatrixColor};
+use clap::{ArgAction, Parser};
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvokedAs {
+    Redpill,
+    MatrixNap,
+    Powernap,
+}
+
+impl InvokedAs {
+    pub fn from_arg0(arg0: &str) -> Self {
+        let base = Path::new(arg0)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        match base {
+            "matrix-nap" => Self::MatrixNap,
+            "powernap" => Self::Powernap,
+            _ => Self::Redpill,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Redpill => "redpill",
+            Self::MatrixNap => "matrix-nap",
+            Self::Powernap => "powernap",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoldMode {
+    Occasional,
+    All,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharsetPreference {
+    Auto,
+    Japanese,
+    Ascii,
+    Lambda,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    Matrix,
+    Powernap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunConfig {
+    pub invoked: InvokedAs,
+    pub mode: RunMode,
+    pub duration: Option<Duration>,
+    pub color: MatrixColor,
+    pub rainbow: bool,
+    pub bold: BoldMode,
+    pub charset: CharsetPreference,
+    pub async_scroll: bool,
+    pub speed: u8,
+    pub old_style: bool,
+    pub changes: bool,
+    pub message: Option<String>,
+    pub screensaver: bool,
+    pub lock: bool,
+    pub font_size: Option<FontSizeSpec>,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "redpill",
+    disable_version_flag = true,
+    disable_help_flag = true,
+    about = "Matrix-style screensaver and display-off keep-awake CLI"
+)]
+struct RawArgs {
+    /// Duration: <N>[s|m|h|d] (e.g. 30, 10s, 5m, 1h)
+    #[arg(value_name = "DURATION")]
+    duration: Option<String>,
+
+    /// Matrix color: green, red, blue, white, yellow, cyan, magenta, black
+    #[arg(short = 'C', long = "color", value_name = "COLOR")]
+    color: Option<String>,
+
+    /// Rainbow color mode
+    #[arg(short = 'r', long = "rainbow", action = ArgAction::SetTrue)]
+    rainbow: bool,
+
+    /// Temporary terminal font size or delta (e.g. 12, -3, +4); restored on exit
+    #[arg(long = "font-size", value_name = "SIZE", allow_hyphen_values = true)]
+    font_size: Option<String>,
+
+    /// Use standard ASCII characters instead of auto Japanese katakana
+    #[arg(long = "ascii", alias = "no-jp", action = ArgAction::SetTrue)]
+    ascii: bool,
+
+    /// Force Japanese half-width katakana characters
+    #[arg(short = 'c', long = "jp", action = ArgAction::SetTrue)]
+    jp: bool,
+
+    /// Lambda mode (every character is λ)
+    #[arg(short = 'm', long = "lambda", action = ArgAction::SetTrue)]
+    lambda: bool,
+
+    /// Occasional bold characters (default)
+    #[arg(short = 'b', long = "bold", action = ArgAction::SetTrue)]
+    bold: bool,
+
+    /// All bold characters
+    #[arg(short = 'B', long = "all-bold", action = ArgAction::SetTrue)]
+    all_bold: bool,
+
+    /// Disable bold characters
+    #[arg(short = 'n', long = "no-bold", action = ArgAction::SetTrue)]
+    no_bold: bool,
+
+    /// Asynchronous scroll (per-column speeds)
+    #[arg(short = 'a', long = "async", action = ArgAction::SetTrue)]
+    async_scroll: bool,
+
+    /// Screen update delay 0-10 (0 fastest, 10 slowest, default 4)
+    #[arg(short = 'u', long = "speed", value_name = "0-10", default_value_t = 4)]
+    speed: u8,
+
+    /// Old-style scrolling
+    #[arg(short = 'o', long = "old-style", action = ArgAction::SetTrue)]
+    old_style: bool,
+
+    /// Mutate characters while scrolling
+    #[arg(short = 'k', long = "changes", action = ArgAction::SetTrue)]
+    changes: bool,
+
+    /// Display a centered banner message over the rain
+    #[arg(short = 'M', long = "message", value_name = "TEXT")]
+    message: Option<String>,
+
+    /// Exit on any keypress (default)
+    #[arg(short = 's', long = "screensaver", action = ArgAction::SetTrue)]
+    screensaver: bool,
+
+    /// Stay open on keypresses (exit with q, Esc, or Ctrl+C; enables live keys)
+    #[arg(long = "no-screensaver", action = ArgAction::SetTrue)]
+    no_screensaver: bool,
+
+    /// Lock screen when terminal loses focus or duration expires
+    #[arg(long = "lock", action = ArgAction::SetTrue)]
+    lock: bool,
+
+    /// Turn off displays while keeping the system awake (powernap mode)
+    #[arg(long = "blank", alias = "display-off", action = ArgAction::SetTrue)]
+    blank: bool,
+
+    /// Show version information
+    #[arg(short = 'V', long = "version", action = ArgAction::SetTrue)]
+    version: bool,
+
+    /// Show help information
+    #[arg(short = 'h', long = "help", action = ArgAction::SetTrue)]
+    help: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliAction {
+    Run(RunConfig),
+    Help(String),
+    Version(String),
+}
+
+pub fn version_line(invoked: InvokedAs) -> String {
+    let git = option_env!("GIT_HASH").unwrap_or("unknown");
+    format!("{} {} ({git})", invoked.as_str(), env!("CARGO_PKG_VERSION"))
+}
+
+pub fn parse_duration(raw: &str) -> Result<Duration, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("duration cannot be empty".into());
+    }
+
+    let (digits, mult): (&str, u64) = match trimmed.as_bytes().last() {
+        Some(b's' | b'S') => (&trimmed[..trimmed.len() - 1], 1),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 60),
+        Some(b'h' | b'H') => (&trimmed[..trimmed.len() - 1], 3_600),
+        Some(b'd' | b'D') => (&trimmed[..trimmed.len() - 1], 86_400),
+        _ => (trimmed, 1),
+    };
+
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid duration '{raw}' (expected <N>[s|m|h|d], e.g. 30, 10s, 5m, 1h)"
+        ));
+    }
+
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("duration '{raw}' is too large"))?;
+    let secs = value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("duration '{raw}' is too large"))?;
+    Ok(Duration::from_secs(secs))
+}
+
+pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
+    match invoked {
+        InvokedAs::Powernap => format!(
+            "powernap — Turn off displays while keeping the system awake\n\n\
+             USAGE:\n  \
+               powernap [<duration>] [options]\n\n\
+             DURATION:\n  \
+               <N>[s|m|h|d]          Keep system awake for at most N seconds (default),\n                        \
+                                     minutes, hours, or days (e.g. 30, 10s, 30m, 1h).\n                        \
+                                     If omitted, runs until displays wake or Ctrl+C.\n\n\
+             OPTIONS:\n  \
+               -h, --help            Show this help message and exit\n  \
+               -V, --version         Show version information and exit\n\n\
+             SUBCOMMANDS:\n  \
+               update [--check]      Update redpill (and powernap/matrix-nap aliases) from GitHub\n\n\
+             EXAMPLES:\n  \
+               powernap              # Turn off displays and stay awake until wake or Ctrl+C\n  \
+               powernap 30m          # Turn off displays and stay awake for up to 30 minutes\n  \
+               powernap 2h           # Turn off displays and stay awake for up to 2 hours\n\n\
+             Alias for `redpill --blank` ({}).",
+            version_line(invoked)
+        ),
+        InvokedAs::Redpill | InvokedAs::MatrixNap => {
+            let name = invoked.as_str();
+            format!(
+                "{name} — Matrix-style screensaver that keeps your device awake\n\n\
+                 USAGE:\n  \
+                   {name} [<duration>] [options]\n  \
+                   {name} powernap [<duration>]\n  \
+                   {name} update [--check] [--version VER] [--force]\n\n\
+                 DURATION:\n  \
+                   <N>[s|m|h|d]          Run for N seconds (default), minutes, hours, or days\n                        \
+                                         Examples: 30, 10s, 5m, 1h\n\n\
+                 OPTIONS:\n  \
+                   -C, --color <color>   Matrix color: green, red, blue, white, yellow, cyan,\n                        \
+                                         magenta, black (default: {default_color})\n  \
+                   -r, --rainbow         Rainbow color mode\n  \
+                   --font-size <size>    Temporary terminal font size or delta (e.g. 12, -3, +4);\n                        \
+                                         automatically restored on exit\n  \
+                   --ascii, --no-jp      Use standard ASCII characters instead of auto Japanese\n  \
+                   -c, --jp              Force Japanese half-width katakana characters\n  \
+                   -m, --lambda          Lambda mode (λ)\n  \
+                   -b, --bold            Occasional bold characters (default)\n  \
+                   -B, --all-bold        All bold characters\n  \
+                   -n, --no-bold         Disable bold characters\n  \
+                   -a, --async           Asynchronous scroll\n  \
+                   -u, --speed <0-10>    Screen update delay (default: 4)\n  \
+                   -o, --old-style       Old-style scrolling\n  \
+                   -k, --changes         Mutate characters while scrolling\n  \
+                   -M, --message <text>  Display a centered message over the rain\n  \
+                   --no-screensaver      Stay open on keypress (q/Esc/Ctrl+C to exit; live keys)\n  \
+                   --lock                Lock screen when terminal loses focus or duration expires\n  \
+                   --blank, --display-off\n                        \
+                                         Turn off displays while keeping the system awake (powernap)\n  \
+                   -V, --version         Show version information and exit\n  \
+                   -h, --help            Show this help message and exit\n\n\
+                 EXAMPLES:\n  \
+                   {name}                        # Themed Japanese matrix until keypress\n  \
+                   {name} 15m --color green      # Green matrix for 15 minutes\n  \
+                   {name} --rainbow --lock       # Rainbow matrix; lock when focus changes\n  \
+                   {name} 1h --ascii             # Classic ASCII matrix for 1 hour\n  \
+                   {name} --blank 30m            # Turn off displays, stay awake for 30 minutes"
+            )
+        }
+    }
+}
+
+/// Resolve last-flag-wins precedence for mutually exclusive style flags from raw argv.
+fn resolve_bold_mode(argv: &[String], raw: &RawArgs) -> BoldMode {
+    let mut mode = BoldMode::Occasional;
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        match arg.as_str() {
+            "-b" | "--bold" => mode = BoldMode::Occasional,
+            "-B" | "--all-bold" => mode = BoldMode::All,
+            "-n" | "--no-bold" => mode = BoldMode::None,
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 => {
+                // Handle combined short flags like -cB or -sb
+                for ch in s.chars().skip(1) {
+                    match ch {
+                        'b' => mode = BoldMode::Occasional,
+                        'B' => mode = BoldMode::All,
+                        'n' => mode = BoldMode::None,
+                        'C' | 'u' | 'M' => break, // takes value
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !(raw.bold || raw.all_bold || raw.no_bold) {
+        BoldMode::Occasional
+    } else {
+        mode
+    }
+}
+
+fn resolve_charset(argv: &[String], raw: &RawArgs) -> CharsetPreference {
+    let mut pref = CharsetPreference::Auto;
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        match arg.as_str() {
+            "--ascii" | "--no-jp" => pref = CharsetPreference::Ascii,
+            "-c" | "--jp" => pref = CharsetPreference::Japanese,
+            "-m" | "--lambda" => pref = CharsetPreference::Lambda,
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 => {
+                for ch in s.chars().skip(1) {
+                    match ch {
+                        'c' => pref = CharsetPreference::Japanese,
+                        'm' => pref = CharsetPreference::Lambda,
+                        'C' | 'u' | 'M' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !(raw.ascii || raw.jp || raw.lambda) {
+        CharsetPreference::Auto
+    } else {
+        pref
+    }
+}
+
+pub fn parse_cli(argv: &[String]) -> Result<CliAction, String> {
+    parse_cli_with_default_color(argv, default_theme_color())
+}
+
+pub fn parse_cli_with_default_color(
+    argv: &[String],
+    default_color: MatrixColor,
+) -> Result<CliAction, String> {
+    let invoked = argv
+        .first()
+        .map(|s| InvokedAs::from_arg0(s))
+        .unwrap_or(InvokedAs::Redpill);
+
+    // Support `redpill powernap [<duration>]` as a subcommand alias for `--blank`.
+    let mut effective_argv = argv.to_vec();
+    let mut forced_powernap = invoked == InvokedAs::Powernap;
+    if effective_argv.get(1).map(String::as_str) == Some("powernap") {
+        forced_powernap = true;
+        effective_argv.remove(1);
+    }
+
+    let raw = RawArgs::try_parse_from(&effective_argv).map_err(|e| e.to_string())?;
+
+    if raw.help {
+        let help_invoked = if forced_powernap && invoked == InvokedAs::Powernap {
+            InvokedAs::Powernap
+        } else {
+            invoked
+        };
+        return Ok(CliAction::Help(help_text(help_invoked, default_color)));
+    }
+
+    if raw.version {
+        return Ok(CliAction::Version(version_line(invoked)));
+    }
+
+    if raw.speed > 10 {
+        return Err(format!(
+            "invalid update speed '{}' (expected 0-10)",
+            raw.speed
+        ));
+    }
+
+    let duration = match raw.duration.as_deref() {
+        Some(d) => Some(parse_duration(d)?),
+        None => None,
+    };
+
+    let color = match raw.color.as_deref() {
+        Some(c) => MatrixColor::from_str(c)?,
+        None => default_color,
+    };
+
+    let font_size = match raw.font_size.as_deref() {
+        Some(s) => Some(parse_font_size(s)?),
+        None => None,
+    };
+
+    let mode = if forced_powernap || raw.blank {
+        RunMode::Powernap
+    } else {
+        RunMode::Matrix
+    };
+
+    let bold = resolve_bold_mode(&effective_argv, &raw);
+    let charset = resolve_charset(&effective_argv, &raw);
+
+    // Screensaver mode (exit on any key) is ON by default unless --no-screensaver is given.
+    let screensaver = !raw.no_screensaver || raw.screensaver;
+
+    Ok(CliAction::Run(RunConfig {
+        invoked,
+        mode,
+        duration,
+        color,
+        rainbow: raw.rainbow,
+        bold,
+        charset,
+        async_scroll: raw.async_scroll,
+        speed: raw.speed,
+        old_style: raw.old_style,
+        changes: raw.changes,
+        message: raw.message,
+        screensaver,
+        lock: raw.lock,
+        font_size,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("10").unwrap(), Duration::from_secs(10));
+        assert_eq!(parse_duration("10s").unwrap(), Duration::from_secs(10));
+        assert_eq!(parse_duration("5m").unwrap(), Duration::from_secs(300));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        assert_eq!(parse_duration("2D").unwrap(), Duration::from_secs(172_800));
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("5w").is_err());
+        assert!(parse_duration("-5s").is_err());
+        assert!(parse_duration("abc").is_err());
+    }
+
+    #[test]
+    fn parses_defaults_and_flags() {
+        let CliAction::Run(cfg) =
+            parse_cli_with_default_color(&args(&["redpill"]), MatrixColor::Green).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.invoked, InvokedAs::Redpill);
+        assert_eq!(cfg.mode, RunMode::Matrix);
+        assert_eq!(cfg.color, MatrixColor::Green);
+        assert_eq!(cfg.bold, BoldMode::Occasional);
+        assert_eq!(cfg.charset, CharsetPreference::Auto);
+        assert_eq!(cfg.speed, 4);
+        assert!(cfg.screensaver);
+        assert!(!cfg.lock);
+        assert!(!cfg.rainbow);
+    }
+
+    #[test]
+    fn parses_negative_font_size_and_matrix_nap_flags() {
+        let CliAction::Run(cfg) = parse_cli_with_default_color(
+            &args(&[
+                "matrix-nap",
+                "15m",
+                "-C",
+                "red",
+                "-B",
+                "--font-size",
+                "-4",
+                "--lock",
+                "--ascii",
+                "-a",
+                "-u",
+                "2",
+                "-o",
+            ]),
+            MatrixColor::Cyan,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.invoked, InvokedAs::MatrixNap);
+        assert_eq!(cfg.mode, RunMode::Matrix);
+        assert_eq!(cfg.duration, Some(Duration::from_secs(900)));
+        assert_eq!(cfg.color, MatrixColor::Red);
+        assert_eq!(cfg.bold, BoldMode::All);
+        assert_eq!(cfg.font_size, Some(FontSizeSpec::Delta(-4)));
+        assert!(cfg.lock);
+        assert_eq!(cfg.charset, CharsetPreference::Ascii);
+        assert!(cfg.async_scroll);
+        assert_eq!(cfg.speed, 2);
+        assert!(cfg.old_style);
+    }
+
+    #[test]
+    fn powernap_invocation_and_subcommand_and_flag() {
+        for argv in [
+            args(&["powernap", "30m"]),
+            args(&["redpill", "powernap", "30m"]),
+            args(&["redpill", "--blank", "30m"]),
+            args(&["redpill", "30m", "--display-off"]),
+        ] {
+            let CliAction::Run(cfg) =
+                parse_cli_with_default_color(&argv, MatrixColor::Cyan).unwrap()
+            else {
+                panic!("expected Run for {argv:?}");
+            };
+            assert_eq!(cfg.mode, RunMode::Powernap);
+            assert_eq!(cfg.duration, Some(Duration::from_secs(1800)));
+        }
+    }
+
+    #[test]
+    fn last_bold_flag_wins() {
+        let CliAction::Run(cfg) =
+            parse_cli_with_default_color(&args(&["redpill", "-B", "-n"]), MatrixColor::Cyan)
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.bold, BoldMode::None);
+    }
+
+    #[test]
+    fn rejects_out_of_range_speed() {
+        assert!(
+            parse_cli_with_default_color(&args(&["redpill", "-u", "11"]), MatrixColor::Cyan)
+                .is_err()
+        );
+    }
+}

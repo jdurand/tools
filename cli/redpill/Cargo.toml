@@ -1,0 +1,38 @@
+[package]
+name = "redpill"
+version = "0.1.0"
+edition = "2021"
+authors = ["Jim Durand <hello@jdurand.com>"]
+description = "Matrix-style terminal screensaver and display-off keep-awake CLI"
+
+[[bin]]
+name = "redpill"
+path = "src/main.rs"
+
+[lib]
+name = "redpill"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.0", features = ["derive"] }
+cli-update = { path = "../../lib/update" }
+crossterm = "0.28"
+dirs = "5.0"
+fastrand = "2.3"
+libc = "0.2"
+serde_json = "1.0"
+signal-hook = "0.3"
+
+[dev-dependencies]
+flate2 = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
