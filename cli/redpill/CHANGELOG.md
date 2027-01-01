@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/jdurand/tools/compare/redpill-v0.2.0...redpill-v0.2.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **redpill:** native macOS lock, CoreGraphics focus tracking, and Rex font control ([#21](https://github.com/jdurand/tools/issues/21)) ([d621ca4](https://github.com/jdurand/tools/commit/d621ca44ab07154edc1ecc3e335c0d7ea02a9806))
+
 ## [0.2.0](https://github.com/jdurand/tools/compare/redpill-v0.1.0...redpill-v0.2.0) (2027-01-01)
 
 

@@ -1,6 +1,6 @@
 [package]
 name = "redpill"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["Jim Durand <hello@jdurand.com>"]
 description = "Matrix-style terminal screensaver and display-off keep-awake CLI"
