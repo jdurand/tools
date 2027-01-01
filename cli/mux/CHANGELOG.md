@@ -5,6 +5,13 @@ released version from Conventional Commits on `main`. Headings look like
 `## [0.1.0](compare-url) (YYYY-MM-DD)` or `## 0.1.0 (YYYY-MM-DD)` for the
 first release.
 
+## [0.4.0](https://github.com/jdurand/tools/compare/mux-v0.3.1...mux-v0.4.0) (2027-01-01)
+
+
+### Features
+
+* **redpill:** add redpill keep-awake matrix screensaver cli ([#12](https://github.com/jdurand/tools/issues/12)) ([ccade44](https://github.com/jdurand/tools/commit/ccade44b81a9dfb67c53d3f265e0729facfc69fc))
+
 ## [0.3.1](https://github.com/jdurand/tools/compare/mux-v0.3.0...mux-v0.3.1) (2026-12-31)
 
 
