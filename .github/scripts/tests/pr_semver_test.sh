@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SH="$ROOT/scripts/pr-semver.sh"
+SH="$ROOT/pr-semver.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 out="$("$SH" rewrite --title "mux: foo" --labels "semver:minor")"
@@ -12,6 +12,12 @@ out="$("$SH" rewrite --title "mux: foo" --labels "semver:patch")"
 
 out="$("$SH" rewrite --title "feat(mux): foo" --labels "semver:minor")"
 [ "$out" = "feat(mux): foo" ] || fail "idempotent rewrite: $out"
+
+out="$("$SH" rewrite --title "redpill: foo" --labels "semver:minor" --files "cli/redpill/src/main.rs")"
+[ "$out" = "feat(redpill): foo" ] || fail "redpill minor rewrite: $out"
+
+out="$("$SH" rewrite --title "feat(redpill): foo" --labels "semver:minor" --files "cli/redpill/src/main.rs,cli/mux/Makefile")"
+[ "$out" = "feat(redpill): foo" ] || fail "preserve explicit scope rewrite: $out"
 
 "$SH" check --title "feat(mux): add filter" --labels "" --files "cli/mux/src/main.rs" >/dev/null
 "$SH" check --title "fix: crash" --labels "" --files "lib/update/src/lib.rs" >/dev/null

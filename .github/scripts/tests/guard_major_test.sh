@@ -11,7 +11,7 @@ pass() { printf 'ok: %s\n' "$*"; }
 
 REPO="$WORKDIR/repo"
 mkdir -p "$REPO/cli/mux"
-cp "$SRC_ROOT/cli/mux/scripts/guard-major-release.sh" "$WORKDIR/guard-major-release.sh"
+cp "$SRC_ROOT/.github/scripts/guard-major-release.sh" "$WORKDIR/guard-major-release.sh"
 chmod +x "$WORKDIR/guard-major-release.sh"
 
 git -C "$REPO" init -q
@@ -32,15 +32,15 @@ PY
 }
 
 # The guard resolves the repo root from its own path, so run a copy placed
-# at cli/mux/scripts inside the temp repo.
+# at .github/scripts inside the temp repo.
 install_guard() {
-  mkdir -p "$REPO/cli/mux/scripts"
-  cp "$SRC_ROOT/cli/mux/scripts/guard-major-release.sh" "$REPO/cli/mux/scripts/guard-major-release.sh"
-  chmod +x "$REPO/cli/mux/scripts/guard-major-release.sh"
+  mkdir -p "$REPO/.github/scripts"
+  cp "$SRC_ROOT/.github/scripts/guard-major-release.sh" "$REPO/.github/scripts/guard-major-release.sh"
+  chmod +x "$REPO/.github/scripts/guard-major-release.sh"
 }
 
 run_guard() {
-  (cd "$REPO" && RELEASE_PR_TITLE="${RELEASE_PR_TITLE-}" RELEASE_TAG="${RELEASE_TAG-}" ./cli/mux/scripts/guard-major-release.sh)
+  (cd "$REPO" && RELEASE_PR_TITLE="${RELEASE_PR_TITLE-}" RELEASE_TAG="${RELEASE_TAG-}" ./.github/scripts/guard-major-release.sh)
 }
 
 install_guard

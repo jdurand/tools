@@ -3,7 +3,7 @@
 # Compare candidates with the last mux-v* tag, not the release-please manifest:
 # merging the release PR updates that manifest before this workflow runs.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CONFIG="$ROOT/release-please-config.json"
 PACKAGE_PATH="${PACKAGE_PATH:-cli/mux}"
 COMPONENT="${COMPONENT:-mux}"

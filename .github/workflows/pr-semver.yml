@@ -48,7 +48,7 @@ jobs:
             echo "skip: PR does not touch cli/mux, cli/redpill, or lib/update"
             exit 0
           fi
-          rewritten="$(cli/mux/scripts/pr-semver.sh rewrite --title "$TITLE" --labels "$LABELS" --files "$FILES")"
+          rewritten="$(.github/scripts/pr-semver.sh rewrite --title "$TITLE" --labels "$LABELS" --files "$FILES")"
           case ",$LABELS," in
             *,semver:minor,*|*,semver:patch,*)
               if printf '%s\n' "$FILES" | grep -Eq '(^|,)(cli/mux(/|$)|cli/redpill(/|$)|lib/update(/|$))'; then
@@ -59,4 +59,4 @@ jobs:
               fi
               ;;
           esac
-          cli/mux/scripts/pr-semver.sh check --title "$TITLE" --labels "$LABELS" --files "$FILES"
+          .github/scripts/pr-semver.sh check --title "$TITLE" --labels "$LABELS" --files "$FILES"
