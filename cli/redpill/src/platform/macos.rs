@@ -17,6 +17,28 @@ use std::time::Duration;
 extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const libc::c_void;
+    static kCGWindowLayer: *const libc::c_void;
+    static kCGWindowNumber: *const libc::c_void;
+    static kCGWindowOwnerPID: *const libc::c_void;
+    static kCGWindowAlpha: *const libc::c_void;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFArrayGetCount(the_array: *const libc::c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const libc::c_void, idx: isize) -> *const libc::c_void;
+    fn CFDictionaryGetValue(
+        the_dict: *const libc::c_void,
+        key: *const libc::c_void,
+    ) -> *const libc::c_void;
+    fn CFNumberGetValue(
+        number: *const libc::c_void,
+        the_type: isize,
+        value_ptr: *mut libc::c_void,
+    ) -> bool;
+    fn CFRelease(cf: *const libc::c_void);
 }
 
 pub struct CaffeinateInhibitor {
@@ -240,16 +262,108 @@ impl ScreenLocker for MacScreenLocker {
 
 pub struct MacFocusTracker;
 
+#[cfg(target_os = "macos")]
+fn cf_dict_i64(dict: *const libc::c_void, key: *const libc::c_void) -> Option<i64> {
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    // SAFETY: `dict` is a valid CFDictionaryRef and `key` is a valid CFStringRef constant.
+    unsafe {
+        let num = CFDictionaryGetValue(dict, key);
+        if num.is_null() {
+            return None;
+        }
+        let mut val: i64 = 0;
+        if CFNumberGetValue(num, K_CF_NUMBER_SINT64_TYPE, (&mut val as *mut i64).cast()) {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cf_dict_f64(dict: *const libc::c_void, key: *const libc::c_void) -> Option<f64> {
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    // SAFETY: `dict` is a valid CFDictionaryRef and `key` is a valid CFStringRef constant.
+    unsafe {
+        let num = CFDictionaryGetValue(dict, key);
+        if num.is_null() {
+            return None;
+        }
+        let mut val: f64 = 0.0;
+        if CFNumberGetValue(num, K_CF_NUMBER_FLOAT64_TYPE, (&mut val as *mut f64).cast()) {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Query the live WindowServer frontmost normal-layer (`layer == 0`) window ID
+/// and owner PID via CoreGraphics. Requires zero macOS permissions (no
+/// Accessibility, Automation, or Screen Recording), works from background
+/// threads without an `NSRunLoop`, and distinguishes windows of the same app.
+#[cfg(target_os = "macos")]
+fn frontmost_window_via_coregraphics() -> Option<String> {
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+    const K_CG_NULL_WINDOW_ID: u32 = 0;
+
+    // SAFETY: CoreGraphics/CoreFoundation C APIs; `array` is released before returning.
+    unsafe {
+        let array = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            K_CG_NULL_WINDOW_ID,
+        );
+        if array.is_null() {
+            return None;
+        }
+        let count = CFArrayGetCount(array);
+        let mut result = None;
+        for idx in 0..count {
+            let dict = CFArrayGetValueAtIndex(array, idx);
+            if dict.is_null() {
+                continue;
+            }
+            if cf_dict_i64(dict, kCGWindowLayer) != Some(0) {
+                continue;
+            }
+            if cf_dict_f64(dict, kCGWindowAlpha).is_some_and(|a| a <= 0.0) {
+                continue;
+            }
+            if let (Some(pid), Some(wid)) = (
+                cf_dict_i64(dict, kCGWindowOwnerPID),
+                cf_dict_i64(dict, kCGWindowNumber),
+            ) {
+                result = Some(format!("{pid}:{wid}"));
+                break;
+            }
+        }
+        CFRelease(array);
+        result
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn frontmost_window_via_coregraphics() -> Option<String> {
+    None
+}
+
 impl FocusTracker for MacFocusTracker {
     fn name(&self) -> &'static str {
-        "macos-osascript"
+        "macos-coregraphics"
     }
 
     fn is_available(&self) -> bool {
-        cfg!(target_os = "macos") && command_exists("osascript")
+        cfg!(target_os = "macos")
     }
 
     fn active_window_id(&self) -> Option<String> {
+        if let Some(id) = frontmost_window_via_coregraphics() {
+            return Some(id);
+        }
+        if !command_exists("osascript") {
+            return None;
+        }
         let out = Command::new("osascript")
             .args([
                 "-e",
@@ -351,6 +465,14 @@ mod tests {
             unsafe {
                 libc::dlclose(handle);
             }
+        }
+    }
+
+    #[test]
+    fn coregraphics_frontmost_window_query_does_not_crash() {
+        // In a GUI session this returns `Some("<pid>:<wid>")`; in headless CI it may be `None`.
+        if let Some(id) = frontmost_window_via_coregraphics() {
+            assert!(id.contains(':'), "expected pid:wid format, got {id}");
         }
     }
 }
