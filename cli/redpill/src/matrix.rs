@@ -2,7 +2,7 @@
 //! transparent terminal background, diff-buffered rendering, optional live
 //! glyph mutation (`-k`), classic scrolling (`-o`), and centered banner (`-M`).
 
-use crate::cli::{BoldMode, CharsetPreference};
+use crate::cli::{BoldMode, CharsetPreference, ShimmerMode};
 use crate::theme::{has_japanese_font_support, MatrixColor};
 use crossterm::{
     cursor, queue,
@@ -150,7 +150,7 @@ pub struct MatrixOptions {
     pub async_scroll: bool,
     pub speed: u8,
     pub old_style: bool,
-    pub changes: bool,
+    pub shimmer: ShimmerMode,
     pub message: Option<String>,
 }
 
@@ -253,7 +253,7 @@ impl MatrixField {
         let charset = self.opts.charset;
         let old_style = self.opts.old_style;
         let async_scroll = self.opts.async_scroll;
-        let changes = self.opts.changes;
+        let shimmer = self.opts.shimmer;
 
         for col in &mut self.streams {
             if async_scroll {
@@ -267,7 +267,7 @@ impl MatrixField {
             if old_style {
                 step_old_style(col, rows, charset, &mut self.rng);
             } else {
-                step_modern(col, rows, charset, changes, &mut self.rng);
+                step_modern(col, rows, charset, shimmer, &mut self.rng);
             }
         }
 
@@ -436,7 +436,7 @@ fn step_modern(
     col: &mut Column,
     rows: usize,
     charset: Charset,
-    changes: bool,
+    shimmer: ShimmerMode,
     rng: &mut fastrand::Rng,
 ) {
     // 1. Collect contiguous active runs (top..=bottom) from top to bottom.
@@ -467,10 +467,15 @@ fn step_modern(
             col.rainbow_colors[next_y] = random_rainbow_color(rng);
         }
 
-        // In `-k` mode, mutate characters inside the falling trail.
-        if changes {
+        // Shimmer: periodically mutate characters inside the falling trail.
+        let mutate_period = match shimmer {
+            ShimmerMode::Subtle => Some(24),
+            ShimmerMode::Intense => Some(8),
+            ShimmerMode::Off => None,
+        };
+        if let Some(period) = mutate_period {
             for glyph in &mut col.glyphs[top..=bottom] {
-                if rng.u8(0..8) == 0 {
+                if rng.u8(0..period) == 0 {
                     *glyph = Some(charset.random_char(rng));
                 }
             }
@@ -558,7 +563,7 @@ mod tests {
             async_scroll: false,
             speed: 4,
             old_style: false,
-            changes: false,
+            shimmer: ShimmerMode::Subtle,
             message: None,
         }
     }
@@ -643,7 +648,7 @@ mod tests {
         opts.old_style = true;
         opts.rainbow = true;
         opts.async_scroll = true;
-        opts.changes = true;
+        opts.shimmer = ShimmerMode::Intense;
         let mut field = MatrixField::with_seed(30, 15, opts, 99);
         for _ in 0..40 {
             field.step();

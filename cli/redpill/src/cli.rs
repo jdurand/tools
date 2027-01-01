@@ -52,6 +52,16 @@ pub enum CharsetPreference {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShimmerMode {
+    /// Subtle movie-style trail glyph shimmer (default).
+    Subtle,
+    /// Lively trail glyph mutation (`-k` / `--changes`).
+    Intense,
+    /// Classic stationary trail glyphs (`--static` / `--no-changes`).
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
     Matrix,
     Powernap,
@@ -69,7 +79,7 @@ pub struct RunConfig {
     pub async_scroll: bool,
     pub speed: u8,
     pub old_style: bool,
-    pub changes: bool,
+    pub shimmer: ShimmerMode,
     pub message: Option<String>,
     pub screensaver: bool,
     pub lock: bool,
@@ -136,9 +146,13 @@ struct RawArgs {
     #[arg(short = 'o', long = "old-style", action = ArgAction::SetTrue)]
     old_style: bool,
 
-    /// Mutate characters while scrolling
+    /// Lively glyph mutation while scrolling (default is subtle shimmer)
     #[arg(short = 'k', long = "changes", action = ArgAction::SetTrue)]
     changes: bool,
+
+    /// Disable trail glyph shimmer (stationary trails)
+    #[arg(long = "static", alias = "no-changes", action = ArgAction::SetTrue)]
+    static_trails: bool,
 
     /// Display a centered banner message over the rain
     #[arg(short = 'M', long = "message", value_name = "TEXT")]
@@ -258,7 +272,9 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    -a, --async           Asynchronous scroll\n  \
                    -u, --speed <0-10>    Screen update delay (default: 4)\n  \
                    -o, --old-style       Old-style scrolling\n  \
-                   -k, --changes         Mutate characters while scrolling\n  \
+                   -k, --changes         Lively glyph mutation while scrolling (default: subtle shimmer)\n  \
+                   --static, --no-changes\n                        \
+                                         Disable trail glyph shimmer (stationary trails)\n  \
                    -M, --message <text>  Display a centered message over the rain\n  \
                    --no-screensaver      Stay open on keypress (q/Esc/Ctrl+C to exit; live keys)\n  \
                    --lock                Lock screen when terminal loses focus or duration expires\n  \
@@ -340,6 +356,34 @@ fn resolve_charset(argv: &[String], raw: &RawArgs) -> CharsetPreference {
     }
 }
 
+fn resolve_shimmer(argv: &[String], raw: &RawArgs) -> ShimmerMode {
+    let mut mode = ShimmerMode::Subtle;
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        match arg.as_str() {
+            "-k" | "--changes" => mode = ShimmerMode::Intense,
+            "--static" | "--no-changes" => mode = ShimmerMode::Off,
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 => {
+                for ch in s.chars().skip(1) {
+                    match ch {
+                        'k' => mode = ShimmerMode::Intense,
+                        'C' | 'u' | 'M' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !(raw.changes || raw.static_trails) {
+        ShimmerMode::Subtle
+    } else {
+        mode
+    }
+}
+
 pub fn parse_cli(argv: &[String]) -> Result<CliAction, String> {
     parse_cli_with_default_color(argv, default_theme_color())
 }
@@ -406,6 +450,7 @@ pub fn parse_cli_with_default_color(
 
     let bold = resolve_bold_mode(&effective_argv, &raw);
     let charset = resolve_charset(&effective_argv, &raw);
+    let shimmer = resolve_shimmer(&effective_argv, &raw);
 
     // Screensaver mode (exit on any key) is ON by default unless --no-screensaver is given.
     let screensaver = !raw.no_screensaver || raw.screensaver;
@@ -421,7 +466,7 @@ pub fn parse_cli_with_default_color(
         async_scroll: raw.async_scroll,
         speed: raw.speed,
         old_style: raw.old_style,
-        changes: raw.changes,
+        shimmer,
         message: raw.message,
         screensaver,
         lock: raw.lock,
@@ -463,6 +508,7 @@ mod tests {
         assert_eq!(cfg.bold, BoldMode::Occasional);
         assert_eq!(cfg.charset, CharsetPreference::Auto);
         assert_eq!(cfg.speed, 4);
+        assert_eq!(cfg.shimmer, ShimmerMode::Subtle);
         assert!(cfg.screensaver);
         assert!(!cfg.lock);
         assert!(!cfg.rainbow);
@@ -539,5 +585,33 @@ mod tests {
             parse_cli_with_default_color(&args(&["redpill", "-u", "11"]), MatrixColor::Cyan)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn shimmer_defaults_subtle_and_respects_last_flag() {
+        let CliAction::Run(cfg) =
+            parse_cli_with_default_color(&args(&["redpill", "--static"]), MatrixColor::Cyan)
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.shimmer, ShimmerMode::Off);
+
+        let CliAction::Run(cfg) =
+            parse_cli_with_default_color(&args(&["redpill", "--static", "-k"]), MatrixColor::Cyan)
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.shimmer, ShimmerMode::Intense);
+
+        let CliAction::Run(cfg) = parse_cli_with_default_color(
+            &args(&["redpill", "-k", "--no-changes"]),
+            MatrixColor::Cyan,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.shimmer, ShimmerMode::Off);
     }
 }

@@ -10,7 +10,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use redpill::{
-    cli::{parse_cli, BoldMode, CliAction, RunConfig, RunMode},
+    cli::{parse_cli, BoldMode, CliAction, RunConfig, RunMode, ShimmerMode},
     font_size::FontSizeGuard,
     inhibitor::{InhibitMode, InhibitorGuard},
     lock::{trigger_lock, FocusMonitor},
@@ -115,7 +115,13 @@ fn handle_interactive_key(field: &mut MatrixField, key: KeyEvent) -> bool {
         KeyCode::Char('b') => field.opts.bold = BoldMode::Occasional,
         KeyCode::Char('B') => field.opts.bold = BoldMode::All,
         KeyCode::Char('n') => field.opts.bold = BoldMode::None,
-        KeyCode::Char('k') => field.opts.changes = !field.opts.changes,
+        KeyCode::Char('k') => {
+            field.opts.shimmer = match field.opts.shimmer {
+                ShimmerMode::Subtle => ShimmerMode::Intense,
+                ShimmerMode::Intense => ShimmerMode::Off,
+                ShimmerMode::Off => ShimmerMode::Subtle,
+            };
+        }
         KeyCode::Char('r') => field.opts.rainbow = !field.opts.rainbow,
         KeyCode::Char('!') => {
             field.opts.rainbow = false;
@@ -188,7 +194,7 @@ fn run_matrix(cfg: &RunConfig, stop: Arc<AtomicBool>) -> Result<()> {
         async_scroll: cfg.async_scroll,
         speed: cfg.speed,
         old_style: cfg.old_style,
-        changes: cfg.changes,
+        shimmer: cfg.shimmer,
         message: cfg.message.clone(),
     };
 

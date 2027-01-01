@@ -36,8 +36,9 @@ redpill 15m --color green      # Green matrix for 15 minutes
 redpill --rainbow --lock       # Rainbow matrix; lock screen on focus loss or exit
 redpill 1h --ascii             # Classic ASCII matrix for 1 hour
 redpill --font-size -4         # Temporarily shrink terminal font size, restore on exit
-redpill --no-screensaver       # Interactive mode (q/Esc/Ctrl+C exits; 0-9 speed, a async, k mutate, b/B/n bold, r rainbow, p pause)
-redpill -k -M "Wake up, Neo"   # Mutating rain with a centered message overlay
+redpill --no-screensaver       # Interactive mode (q/Esc/Ctrl+C exits; 0-9 speed, a async, k shimmer, b/B/n bold, r rainbow, p pause)
+redpill -k -M "Wake up, Neo"   # Intense glyph mutation with a centered message overlay
+redpill --static               # Stationary trails (disable default subtle shimmer)
 redpill --blank 30m            # Turn off displays while keeping the system awake (same as `powernap 30m`)
 redpill powernap               # Turn off displays until wake or Ctrl+C
 ```
