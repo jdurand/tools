@@ -36,8 +36,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cli/mux/scripts/guard-major-release.sh
-          PACKAGE_PATH=cli/redpill COMPONENT=redpill TAG_PREFIX=redpill-v cli/mux/scripts/guard-major-release.sh
+          .github/scripts/guard-major-release.sh
+          PACKAGE_PATH=cli/redpill COMPONENT=redpill TAG_PREFIX=redpill-v .github/scripts/guard-major-release.sh
       - uses: googleapis/release-please-action@v5
         id: release
         with:
@@ -51,8 +51,8 @@ jobs:
           MUX_RELEASE_TAG: ${{ steps.release.outputs['cli/mux--tag_name'] }}
           REDPILL_RELEASE_TAG: ${{ steps.release.outputs['cli/redpill--tag_name'] }}
         run: |
-          RELEASE_TAG="$MUX_RELEASE_TAG" cli/mux/scripts/guard-major-release.sh
-          PACKAGE_PATH=cli/redpill COMPONENT=redpill TAG_PREFIX=redpill-v RELEASE_TAG="$REDPILL_RELEASE_TAG" cli/mux/scripts/guard-major-release.sh
+          RELEASE_TAG="$MUX_RELEASE_TAG" .github/scripts/guard-major-release.sh
+          PACKAGE_PATH=cli/redpill COMPONENT=redpill TAG_PREFIX=redpill-v RELEASE_TAG="$REDPILL_RELEASE_TAG" .github/scripts/guard-major-release.sh
 
   build-mux:
     name: Build and attach mux binaries
