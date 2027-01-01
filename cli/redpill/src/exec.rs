@@ -16,7 +16,9 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub exit_code: i32,
-    pub killed_by_signal: bool,
+    /// `true` only when the child command was successfully spawned and exited
+    /// normally (not killed by a signal, and not a spawn/wait failure).
+    pub completed_normally: bool,
 }
 
 /// Run `cmd[0]` with `cmd[1..]` while keeping the system awake.
@@ -26,8 +28,9 @@ pub struct ExecOutcome {
 ///   handles `Ctrl+C` naturally (confirm/cancel prompts, graceful cleanup) and
 ///   `redpill` still reaps it, releases the sleep inhibitor, and returns its
 ///   exact exit status.
-/// - `SIGTERM` / `SIGHUP` sent directly to `redpill` are forwarded to the child
-///   so the child exits cleanly before the inhibitor is released.
+/// - `SIGTERM` and `SIGHUP` sent directly to `redpill` are tracked separately
+///   and forwarded as the same signal to the child so it can run its matching
+///   handler before the inhibitor is released.
 pub fn run_exec(
     cmd: &[String],
     mode: InhibitMode,
@@ -38,7 +41,7 @@ pub fn run_exec(
         eprintln!("{invoked_name}: missing command");
         return ExecOutcome {
             exit_code: 2,
-            killed_by_signal: false,
+            completed_normally: false,
         };
     };
 
@@ -46,18 +49,18 @@ pub fn run_exec(
 
     // Register signal handlers before spawning so Ctrl+C during interactive
     // child prompts does not abruptly kill redpill before the child finishes.
-    let term_requested = Arc::new(AtomicBool::new(false));
     let int_received = Arc::new(AtomicBool::new(false));
+    let term_received = Arc::new(AtomicBool::new(false));
+    let hup_received = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     let signal_ids = {
         let mut ids = Vec::new();
-        if let Ok(id) =
-            signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&int_received))
-        {
-            ids.push(id);
-        }
-        for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
-            if let Ok(id) = signal_hook::flag::register(sig, Arc::clone(&term_requested)) {
+        for (sig, flag) in [
+            (signal_hook::consts::SIGINT, Arc::clone(&int_received)),
+            (signal_hook::consts::SIGTERM, Arc::clone(&term_received)),
+            (signal_hook::consts::SIGHUP, Arc::clone(&hup_received)),
+        ] {
+            if let Ok(id) = signal_hook::flag::register(sig, flag) {
                 ids.push(id);
             }
         }
@@ -94,20 +97,31 @@ pub fn run_exec(
             };
             return ExecOutcome {
                 exit_code: code,
-                killed_by_signal: false,
+                completed_normally: false,
             };
         }
     };
 
     let mut forwarded_term = false;
+    let mut forwarded_hup = false;
     let status = loop {
-        if !forwarded_term && term_requested.load(Ordering::Relaxed) {
+        if !forwarded_term && term_received.load(Ordering::Relaxed) {
             forwarded_term = true;
             #[cfg(unix)]
             {
                 // SAFETY: sending SIGTERM to our own still-running child PID.
                 unsafe {
                     libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+            }
+        }
+        if !forwarded_hup && hup_received.load(Ordering::Relaxed) {
+            forwarded_hup = true;
+            #[cfg(unix)]
+            {
+                // SAFETY: sending SIGHUP to our own still-running child PID.
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGHUP);
                 }
             }
         }
@@ -130,7 +144,7 @@ pub fn run_exec(
             if let Some(code) = status.code() {
                 ExecOutcome {
                     exit_code: code,
-                    killed_by_signal: false,
+                    completed_normally: true,
                 }
             } else {
                 #[cfg(unix)]
@@ -139,14 +153,14 @@ pub fn run_exec(
                     let sig = status.signal().unwrap_or(1);
                     ExecOutcome {
                         exit_code: 128 + sig,
-                        killed_by_signal: true,
+                        completed_normally: false,
                     }
                 }
                 #[cfg(not(unix))]
                 {
                     ExecOutcome {
                         exit_code: 1,
-                        killed_by_signal: true,
+                        completed_normally: false,
                     }
                 }
             }
@@ -155,7 +169,7 @@ pub fn run_exec(
             eprintln!("{invoked_name}: failed waiting for '{program}': {err}");
             ExecOutcome {
                 exit_code: 1,
-                killed_by_signal: false,
+                completed_normally: false,
             }
         }
     }
@@ -166,7 +180,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn propagates_exit_codes_and_missing_command() {
+    fn propagates_exit_codes_and_distinguishes_spawn_failure() {
         let ok = run_exec(
             &["sh".into(), "-c".into(), "exit 0".into()],
             InhibitMode::SystemOnly,
@@ -174,7 +188,7 @@ mod tests {
             "redpill",
         );
         assert_eq!(ok.exit_code, 0);
-        assert!(!ok.killed_by_signal);
+        assert!(ok.completed_normally);
 
         let fail = run_exec(
             &["sh".into(), "-c".into(), "exit 42".into()],
@@ -183,7 +197,7 @@ mod tests {
             "redpill",
         );
         assert_eq!(fail.exit_code, 42);
-        assert!(!fail.killed_by_signal);
+        assert!(fail.completed_normally);
 
         let missing = run_exec(
             &["redpill-definitely-nonexistent-binary-12345".into()],
@@ -192,5 +206,6 @@ mod tests {
             "redpill",
         );
         assert_eq!(missing.exit_code, 127);
+        assert!(!missing.completed_normally);
     }
 }

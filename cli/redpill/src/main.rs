@@ -351,7 +351,7 @@ fn main() -> ExitCode {
                     cfg.invoked.as_str(),
                 );
                 let mut exit_code = outcome.exit_code;
-                if cfg.lock && !outcome.killed_by_signal {
+                if cfg.lock && outcome.completed_normally {
                     if let Err(err) = trigger_lock() {
                         eprintln!("{}: {err}", cfg.invoked.as_str());
                         if exit_code == 0 {

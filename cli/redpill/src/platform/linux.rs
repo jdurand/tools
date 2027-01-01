@@ -60,6 +60,8 @@ impl SleepInhibitor for SystemdInhibitor {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            // Isolate systemd-inhibit from terminal-generated Ctrl+C (SIGINT) sent
+            // to the foreground process group when wrapping interactive commands.
             cmd.process_group(0);
         }
         if let Ok(child) = cmd.spawn() {

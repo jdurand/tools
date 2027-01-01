@@ -401,10 +401,17 @@ fn flag_takes_value(arg: &str) -> bool {
     ) {
         return true;
     }
-    // Combined short flag cluster ending in a value-taking short option (e.g. `-sC green`).
+    // Scan a short-option cluster and stop at the first value-taking option.
+    // Only consume the next argv token if nothing is attached after that option
+    // (e.g. `-sC green` consumes `green`, whereas `-Mmenu` already has `menu` attached).
     if let Some(cluster) = arg.strip_prefix('-') {
-        if !cluster.starts_with('-') && cluster.len() > 1 {
-            return matches!(cluster.chars().last(), Some('C' | 'u' | 'M'));
+        if !cluster.starts_with('-') && !cluster.is_empty() {
+            let mut chars = cluster.chars();
+            while let Some(ch) = chars.next() {
+                if matches!(ch, 'C' | 'u' | 'M') {
+                    return chars.next().is_none();
+                }
+            }
         }
     }
     false
@@ -773,6 +780,17 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(cfg.mode, RunMode::Exec(args(&["brew", "--help"])));
+
+        // Attached short-option value ending in 'u'/'C'/'M' must not consume the command.
+        let CliAction::Run(cfg) = parse_cli_with_default_color(
+            &args(&["redpill", "-Mmenu", "echo", "hello"]),
+            MatrixColor::Cyan,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.message.as_deref(), Some("menu"));
+        assert_eq!(cfg.mode, RunMode::Exec(args(&["echo", "hello"])));
     }
 
     #[test]

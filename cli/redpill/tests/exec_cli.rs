@@ -85,3 +85,36 @@ fn explicit_separator_runs_commands_named_update() {
         "update --check"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn sighup_forwarded_as_sighup_not_sigterm() {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    let script = r#"trap 'echo GOT_HUP; exit 29' HUP; trap 'echo GOT_TERM; exit 43' TERM; echo READY; while true; do sleep 0.1; done"#;
+    let mut child = redpill_bin()
+        .args(["sh", "-c", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "READY");
+
+    // Send SIGHUP directly to redpill and verify the child receives HUP (not TERM).
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGHUP);
+    }
+
+    let status = child.wait().unwrap();
+    let mut rest = String::new();
+    let _ = std::io::Read::read_to_string(&mut reader, &mut rest);
+    // Give child output flush a brief guarantee via wait() already completed.
+    let _ = Duration::from_millis(0);
+    assert_eq!(status.code(), Some(29), "stdout: {rest:?}");
+    assert!(rest.contains("GOT_HUP"), "stdout: {rest:?}");
+}
