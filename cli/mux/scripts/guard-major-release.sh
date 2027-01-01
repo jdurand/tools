@@ -5,12 +5,14 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 CONFIG="$ROOT/release-please-config.json"
-CARGO="$ROOT/cli/mux/Cargo.toml"
-TAG_PREFIX="mux-v"
+PACKAGE_PATH="${PACKAGE_PATH:-cli/mux}"
+COMPONENT="${COMPONENT:-mux}"
+CARGO="$ROOT/$PACKAGE_PATH/Cargo.toml"
+TAG_PREFIX="${TAG_PREFIX:-${COMPONENT}-v}"
 
-release_as="$(python3 - "$CONFIG" <<'PY'
+release_as="$(python3 - "$CONFIG" "$PACKAGE_PATH" <<'PY'
 import json, sys
-pkg = json.load(open(sys.argv[1]))["packages"]["cli/mux"]
+pkg = json.load(open(sys.argv[1]))["packages"].get(sys.argv[2], {})
 print(pkg.get("release-as") or "")
 PY
 )"
@@ -40,7 +42,7 @@ fi
 if [ -n "${RELEASE_PR_TITLE+x}" ]; then
   title="$RELEASE_PR_TITLE"
 else
-  title="$(gh pr list --state open --json title --jq '.[] | select(.title | startswith("chore(main): release mux ")) | .title' | head -n 1 || true)"
+  title="$(gh pr list --state open --json title --jq ".[] | select(.title | startswith(\"chore(main): release ${COMPONENT} \")) | .title" | head -n 1 || true)"
 fi
 
 candidates=()
@@ -49,7 +51,7 @@ add_candidate() {
   [ -n "$ver" ] || return 0
   ver="${ver#"$TAG_PREFIX"}"
   if ! plain_version "$ver"; then
-    printf 'mux release candidate %s is not a plain X.Y.Z version\n' "$ver" >&2
+    printf '%s release candidate %s is not a plain X.Y.Z version\n' "$COMPONENT" "$ver" >&2
     exit 1
   fi
   candidates+=("$ver")
@@ -66,7 +68,7 @@ if [ -n "$title" ]; then
 fi
 
 if [ "${#candidates[@]}" -eq 0 ]; then
-  echo "no mux release candidate"
+  echo "no ${COMPONENT} release candidate"
   exit 0
 fi
 

@@ -1,21 +1,21 @@
 ---
 name: semver-release
-description: Classify mux and cli-update changes as minor or patch, apply the matching semver label or Conventional PR title, and leave version bumps and tags to release-please. Use when editing cli/mux or lib/update.
+description: Classify cli/mux, cli/redpill, and cli-update changes as minor or patch, apply the matching semver label or Conventional PR title, and leave version bumps and tags to release-please. Use when editing cli/mux, cli/redpill, or lib/update.
 ---
 
-# Semver for mux
+# Semver for CLI tools (`mux`, `redpill`)
 
 release-please owns the version bump. Agents classify the change, label or title the PR, and do not tag or publish a release unless Jim asks.
 
 ## Classify as you work
 
-While editing `cli/mux` or `lib/update` (the shared library mux uses):
+While editing `cli/mux`, `cli/redpill`, or `lib/update` (the shared library they use):
 
 | Change | Level | Label | Title |
 | --- | --- | --- | --- |
-| New user-visible feature, flag, command, or behavior | minor (`0.1.0` → `0.2.0`) | `semver:minor` | `feat(mux): …` |
-| Bug fix, perf tweak, refactor, docs, or small polish | patch (`0.1.0` → `0.1.1`) | `semver:patch` | `fix(mux): …` |
-| Breaking change | still minor before 1.0; never major | `semver:minor` and flag it in the PR | `feat(mux): …` |
+| New user-visible feature, flag, command, or behavior | minor (`0.1.0` → `0.2.0`) | `semver:minor` | `feat(<tool>): …` |
+| Bug fix, perf tweak, refactor, docs, or small polish | patch (`0.1.0` → `0.1.1`) | `semver:patch` | `fix(<tool>): …` |
+| Breaking change | still minor before 1.0; never major | `semver:minor` and flag it in the PR | `feat(<tool>): …` |
 
 The bump for a PR is the highest of its changes. One new flag plus a bug fix is minor.
 

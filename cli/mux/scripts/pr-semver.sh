@@ -38,7 +38,7 @@ has_label() {
   return 1
 }
 
-touches_mux() {
+touches_cli() {
   if [ -z "$FILES" ]; then
     return 0
   fi
@@ -47,10 +47,28 @@ touches_mux() {
   for file in $FILES; do
     file="$(printf '%s' "$file" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     case "$file" in
-      cli/mux|cli/mux/*|lib/update|lib/update/*) return 0 ;;
+      cli/mux|cli/mux/*|cli/redpill|cli/redpill/*|lib/update|lib/update/*) return 0 ;;
     esac
   done
   return 1
+}
+
+detect_scope() {
+  local has_mux=0 has_redpill=0
+  local IFS=','
+  local file
+  for file in $FILES; do
+    file="$(printf '%s' "$file" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$file" in
+      cli/mux|cli/mux/*) has_mux=1 ;;
+      cli/redpill|cli/redpill/*) has_redpill=1 ;;
+    esac
+  done
+  if [ "$has_redpill" -eq 1 ] && [ "$has_mux" -eq 0 ]; then
+    printf 'redpill\n'
+  else
+    printf 'mux\n'
+  fi
 }
 
 conventional_re='^(feat|fix|perf|refactor|docs|chore|ci|build|test)(\([A-Za-z0-9._/-]+\))?!?: .+'
@@ -59,25 +77,35 @@ is_conventional() {
   printf '%s\n' "$TITLE" | grep -Eq "$conventional_re"
 }
 
-strip_mux_prefix() {
+strip_tool_prefix() {
   local t="$1"
+  local scope="$2"
   case "$t" in
+    "${scope}: "*|"${scope}:"*) printf '%s\n' "${t#"${scope}":}" | sed 's/^[[:space:]]*//' ;;
     mux:\ *|mux:*) printf '%s\n' "${t#mux:}" | sed 's/^[[:space:]]*//' ;;
+    redpill:\ *|redpill:*) printf '%s\n' "${t#redpill:}" | sed 's/^[[:space:]]*//' ;;
     *) printf '%s\n' "$t" ;;
   esac
 }
 
 rewrite_title() {
   local kind="$1"
+  local scope
+  scope="$(detect_scope)"
   local desc
   if is_conventional; then
-    # Keep an already Conventional title, but force the type to match the label.
+    # Keep an already Conventional title and its scope if present, forcing the type to match the label.
+    local existing_scope
+    existing_scope="$(printf '%s\n' "$TITLE" | sed -nE 's/^[a-z]+\(([^)]+)\)!?: .+/\1/p')"
+    if [ -n "$existing_scope" ]; then
+      scope="$existing_scope"
+    fi
     desc="$(printf '%s\n' "$TITLE" | sed -E 's/^[a-z]+(\([^)]+\))?!?: //')"
   else
-    desc="$(strip_mux_prefix "$TITLE")"
+    desc="$(strip_tool_prefix "$TITLE" "$scope")"
   fi
   [ -n "$desc" ] || die "PR title is empty after rewrite"
-  printf '%s(mux): %s\n' "$kind" "$desc"
+  printf '%s(%s): %s\n' "$kind" "$scope" "$desc"
 }
 
 if [ "$MODE" != "check" ] && [ "$MODE" != "rewrite" ]; then
@@ -86,8 +114,8 @@ fi
 
 [ -n "$TITLE" ] || die "missing --title"
 
-if ! touches_mux; then
-  echo "skip: PR does not touch cli/mux or lib/update"
+if ! touches_cli; then
+  echo "skip: PR does not touch cli/mux, cli/redpill, or lib/update"
   exit 0
 fi
 

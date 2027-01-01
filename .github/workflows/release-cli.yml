@@ -1,6 +1,6 @@
 # Per-tool GitHub Releases for crates under cli/.
 # Shared libraries such as cli-update live under lib/, not cli/.
-# Manual path: push a mux-v* tag (Jim's credentials) or workflow_dispatch.
+# Manual path: push a <tool>-v* tag (Jim's credentials) or workflow_dispatch.
 # Automated path: release-please.yml calls this workflow with the tag,
 # because a GITHUB_TOKEN tag push does not start another workflow.
 # release-please already created the GitHub Release; this workflow builds
@@ -11,29 +11,22 @@ on:
   push:
     tags:
       - "mux-v*"
+      - "redpill-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. mux-v0.1.0)"
+        description: "Release tag to build and publish (e.g. mux-v0.1.0 or redpill-v0.1.0)"
         required: true
         type: string
   workflow_call:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. mux-v0.1.0)"
+        description: "Release tag to build and publish (e.g. mux-v0.1.0 or redpill-v0.1.0)"
         required: true
         type: string
 
 permissions:
   contents: read
-
-env:
-  TOOL: mux
-  TAG_PREFIX: mux-v
-  MANIFEST: cli/mux/Cargo.toml
-  CHANGELOG: cli/mux/CHANGELOG.md
-  BINARY: mux-session-manager
-  RELEASE_TAG_PATTERN: '^mux-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 
 jobs:
   verify:
@@ -41,6 +34,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      tool: ${{ steps.tag.outputs.tool }}
+      tag_prefix: ${{ steps.tag.outputs.tag_prefix }}
+      package_dir: ${{ steps.tag.outputs.package_dir }}
+      manifest: ${{ steps.tag.outputs.manifest }}
+      changelog: ${{ steps.tag.outputs.changelog }}
+      binary: ${{ steps.tag.outputs.binary }}
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.version.outputs.sha }}
     steps:
@@ -60,11 +59,36 @@ jobs:
           else
             tag="$REF_NAME"
           fi
-          if ! printf '%s\n' "$tag" | grep -Eqx "$RELEASE_TAG_PATTERN"; then
-            printf 'release tag must match %s<major>.<minor>.<patch>[-<prerelease>]\n' "$TAG_PREFIX" >&2
+          case "$tag" in
+            mux-v*)
+              tool="mux"
+              tag_prefix="mux-v"
+              package_dir="cli/mux"
+              binary="mux-session-manager"
+              ;;
+            redpill-v*)
+              tool="redpill"
+              tag_prefix="redpill-v"
+              package_dir="cli/redpill"
+              binary="redpill"
+              ;;
+            *)
+              printf 'unsupported release tag %s (expected mux-v* or redpill-v*)\n' "$tag" >&2
+              exit 1
+              ;;
+          esac
+          pattern="^${tag_prefix}[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+          if ! printf '%s\n' "$tag" | grep -Eqx "$pattern"; then
+            printf 'release tag must match %s<major>.<minor>.<patch>[-<prerelease>]\n' "$tag_prefix" >&2
             exit 1
           fi
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'tool=%s\n' "$tool" >> "$GITHUB_OUTPUT"
+          printf 'tag_prefix=%s\n' "$tag_prefix" >> "$GITHUB_OUTPUT"
+          printf 'package_dir=%s\n' "$package_dir" >> "$GITHUB_OUTPUT"
+          printf 'manifest=%s/Cargo.toml\n' "$package_dir" >> "$GITHUB_OUTPUT"
+          printf 'changelog=%s/CHANGELOG.md\n' "$package_dir" >> "$GITHUB_OUTPUT"
+          printf 'binary=%s\n' "$binary" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
         uses: actions/checkout@v7
@@ -76,6 +100,8 @@ jobs:
         shell: bash
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          TAG_PREFIX: ${{ steps.tag.outputs.tag_prefix }}
+          MANIFEST: ${{ steps.tag.outputs.manifest }}
         run: |
           set -euo pipefail
           ver="${TAG#"$TAG_PREFIX"}"
@@ -113,10 +139,14 @@ jobs:
       - name: Build and pack
         env:
           COPYFILE_DISABLE: "1"
+          MANIFEST: ${{ needs.verify.outputs.manifest }}
+          PACKAGE_DIR: ${{ needs.verify.outputs.package_dir }}
+          BINARY: ${{ needs.verify.outputs.binary }}
+          TAG_PREFIX: ${{ needs.verify.outputs.tag_prefix }}
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path "$MANIFEST" --bins --target "${{ matrix.target }}"
-          bin="cli/mux/target/${{ matrix.target }}/release/${BINARY}"
+          bin="${PACKAGE_DIR}/target/${{ matrix.target }}/release/${BINARY}"
           test -f "$bin"
           ver="${{ needs.verify.outputs.version }}"
           name="${TAG_PREFIX}${ver}-${{ matrix.triple }}.tar.gz"
@@ -126,8 +156,8 @@ jobs:
           echo "packed ${name}"
       - uses: actions/upload-artifact@v7
         with:
-          name: mux-${{ matrix.triple }}
-          path: mux-v*.tar.gz
+          name: ${{ needs.verify.outputs.tool }}-${{ matrix.triple }}
+          path: ${{ needs.verify.outputs.tag_prefix }}*.tar.gz
           if-no-files-found: error
 
   # One hosted Mac is enough for both Darwin triples. macos-latest tracks the
@@ -148,12 +178,16 @@ jobs:
       - name: Build and pack Darwin archives
         env:
           COPYFILE_DISABLE: "1"
+          MANIFEST: ${{ needs.verify.outputs.manifest }}
+          PACKAGE_DIR: ${{ needs.verify.outputs.package_dir }}
+          BINARY: ${{ needs.verify.outputs.binary }}
+          TAG_PREFIX: ${{ needs.verify.outputs.tag_prefix }}
         run: |
           set -euo pipefail
           ver="${{ needs.verify.outputs.version }}"
           for triple in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --manifest-path "$MANIFEST" --bins --target "$triple"
-            bin="cli/mux/target/${triple}/release/${BINARY}"
+            bin="${PACKAGE_DIR}/target/${triple}/release/${BINARY}"
             test -f "$bin"
             name="${TAG_PREFIX}${ver}-${triple}.tar.gz"
             stage="$(mktemp -d)"
@@ -163,13 +197,13 @@ jobs:
           done
       - uses: actions/upload-artifact@v7
         with:
-          name: mux-aarch64-apple-darwin
-          path: mux-v*-aarch64-apple-darwin.tar.gz
+          name: ${{ needs.verify.outputs.tool }}-aarch64-apple-darwin
+          path: ${{ needs.verify.outputs.tag_prefix }}*-aarch64-apple-darwin.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
-          name: mux-x86_64-apple-darwin
-          path: mux-v*-x86_64-apple-darwin.tar.gz
+          name: ${{ needs.verify.outputs.tool }}-x86_64-apple-darwin
+          path: ${{ needs.verify.outputs.tag_prefix }}*-x86_64-apple-darwin.tar.gz
           if-no-files-found: error
 
   release:
@@ -185,10 +219,13 @@ jobs:
           ref: refs/tags/${{ needs.verify.outputs.tag }}
       - uses: actions/download-artifact@v8
         with:
-          pattern: mux-*
+          pattern: ${{ needs.verify.outputs.tool }}-*
           merge-multiple: true
       - name: Checksums and release notes
         env:
+          TOOL: ${{ needs.verify.outputs.tool }}
+          TAG_PREFIX: ${{ needs.verify.outputs.tag_prefix }}
+          CHANGELOG: ${{ needs.verify.outputs.changelog }}
           VERSION: ${{ needs.verify.outputs.version }}
           TAG: ${{ needs.verify.outputs.tag }}
         run: |
@@ -203,13 +240,15 @@ jobs:
           # release-please writes "## [x.y.z](compare) (date)" and, for a first
           # release with no previous tag, "## x.y.z (date)". Manual releases
           # still use "## [x.y.z] - YYYY-MM-DD".
-          awk -v ver="$VERSION" '
-            $0 ~ "^## \\[?" ver "(\\]| |$)" { capture = 1 }
-            capture && /^## / && $0 !~ "^## \\[?" ver "(\\]| |$)" { exit }
-            capture { print }
-          ' "$CHANGELOG" > release-notes.md
+          if [ -f "$CHANGELOG" ]; then
+            awk -v ver="$VERSION" '
+              $0 ~ "^## \\[?" ver "(\\]| |$)" { capture = 1 }
+              capture && /^## / && $0 !~ "^## \\[?" ver "(\\]| |$)" { exit }
+              capture { print }
+            ' "$CHANGELOG" > release-notes.md
+          fi
           if [ ! -s release-notes.md ]; then
-            printf 'mux %s\n' "$VERSION" > release-notes.md
+            printf '%s %s\n' "$TOOL" "$VERSION" > release-notes.md
           fi
       # Reuse the draft release-please already created. Creating a second
       # release with target_commitish fails with 403 when main has moved and
@@ -218,6 +257,7 @@ jobs:
       - name: Ensure draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          TOOL: ${{ needs.verify.outputs.tool }}
           TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
@@ -240,6 +280,7 @@ jobs:
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_PREFIX: ${{ needs.verify.outputs.tag_prefix }}
           TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
@@ -250,11 +291,6 @@ jobs:
             printf 'expected 4 archives, found %s\n' "${#files[@]}" >&2
             exit 1
           fi
-          globbed=(mux-v*.tar.gz)
-          if [ "${#globbed[@]}" -eq 0 ]; then
-            printf 'no files matched mux-v*.tar.gz\n' >&2
-            exit 1
-          fi
           if [ ! -f SHA256SUMS ]; then
             printf 'SHA256SUMS is missing\n' >&2
             exit 1
@@ -263,6 +299,7 @@ jobs:
       - name: Publish release after assets
         env:
           GH_TOKEN: ${{ github.token }}
+          TOOL: ${{ needs.verify.outputs.tool }}
           TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |

@@ -1,5 +1,5 @@
-# Enforce Conventional PR titles for mux / cli-update changes so the squash
-# commit on main is what release-please reads.
+# Enforce Conventional PR titles for CLI tools / cli-update changes so the
+# squash commit on main is what release-please reads.
 #
 # Uses pull_request (not pull_request_target): these are same-repo branches,
 # and pull_request_target would run with a write token against untrusted fork
@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   semver:
-    name: Check mux semver title
+    name: Check CLI semver title
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -44,14 +44,14 @@ jobs:
           FILES: ${{ steps.files.outputs.files }}
         run: |
           set -euo pipefail
-          if ! printf '%s\n' "$FILES" | grep -Eq '(^|,)(cli/mux(/|$)|lib/update(/|$))'; then
-            echo "skip: PR does not touch cli/mux or lib/update"
+          if ! printf '%s\n' "$FILES" | grep -Eq '(^|,)(cli/mux(/|$)|cli/redpill(/|$)|lib/update(/|$))'; then
+            echo "skip: PR does not touch cli/mux, cli/redpill, or lib/update"
             exit 0
           fi
           rewritten="$(cli/mux/scripts/pr-semver.sh rewrite --title "$TITLE" --labels "$LABELS" --files "$FILES")"
           case ",$LABELS," in
             *,semver:minor,*|*,semver:patch,*)
-              if printf '%s\n' "$FILES" | grep -Eq '(^|,)(cli/mux(/|$)|lib/update(/|$))'; then
+              if printf '%s\n' "$FILES" | grep -Eq '(^|,)(cli/mux(/|$)|cli/redpill(/|$)|lib/update(/|$))'; then
                 if [ "$rewritten" != "$TITLE" ]; then
                   gh pr edit "$PR" --title "$rewritten"
                   TITLE="$rewritten"
