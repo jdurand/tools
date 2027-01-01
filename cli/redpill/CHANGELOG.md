@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/jdurand/tools/compare/redpill-v0.1.0...redpill-v0.2.0) (2027-01-01)
+
+
+### Features
+
+* **redpill:** wrap and keep awake interactive commands ([#13](https://github.com/jdurand/tools/issues/13)) ([996dfc8](https://github.com/jdurand/tools/commit/996dfc868ae23f4237291b4e41541428db656166))
+
 ## 0.1.0 (2027-01-01)
 
 
