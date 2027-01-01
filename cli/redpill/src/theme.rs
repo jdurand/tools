@@ -84,25 +84,35 @@ impl FromStr for MatrixColor {
 /// Read the active dotfiles theme color, preferring `themes/current/redpill` and
 /// falling back to `themes/current/matrix-nap`, then `cyan`.
 pub fn default_theme_color() -> MatrixColor {
+    default_theme_source().0
+}
+
+/// Returns `(color, source_path)` where `source_path` is `Some(path)` if a
+/// theme palette file was loaded, or `None` when using the built-in default.
+pub fn default_theme_source() -> (MatrixColor, Option<std::path::PathBuf>) {
     match dirs::home_dir() {
-        Some(home) => default_theme_color_from(&home),
-        None => MatrixColor::Cyan,
+        Some(home) => default_theme_source_from(&home),
+        None => (MatrixColor::Cyan, None),
     }
 }
 
 pub fn default_theme_color_from(home: &Path) -> MatrixColor {
+    default_theme_source_from(home).0
+}
+
+pub fn default_theme_source_from(home: &Path) -> (MatrixColor, Option<std::path::PathBuf>) {
     let theme_dir = home.join(".dotfiles/themes/current");
     for filename in ["redpill", "matrix-nap"] {
         let path = theme_dir.join(filename);
         if let Ok(contents) = std::fs::read_to_string(&path) {
             if let Some(first_line) = contents.lines().next() {
                 if let Ok(color) = MatrixColor::from_str(first_line) {
-                    return color;
+                    return (color, Some(path));
                 }
             }
         }
     }
-    MatrixColor::Cyan
+    (MatrixColor::Cyan, None)
 }
 
 /// Detect whether half-width katakana (U+FF66 `ｦ`) is supported by a local font.

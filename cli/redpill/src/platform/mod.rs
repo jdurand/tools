@@ -25,6 +25,9 @@ pub enum InhibitMode {
 /// Adapter for preventing system or display idle/sleep.
 pub trait SleepInhibitor: Send {
     fn name(&self) -> &'static str;
+    fn is_available(&self) -> bool {
+        true
+    }
     fn start(&mut self, mode: InhibitMode, duration: Option<Duration>, reason: &str) -> bool;
     fn is_alive(&mut self) -> bool {
         true
@@ -180,6 +183,14 @@ impl DisplayChain {
             }
         }
         None
+    }
+
+    /// Names of all adapters in this chain paired with their availability.
+    pub fn adapter_statuses(&self) -> Vec<(&'static str, bool)> {
+        self.adapters
+            .iter()
+            .map(|a| (a.name(), a.is_available()))
+            .collect()
     }
 }
 

@@ -244,6 +244,7 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                -h, --help            Show this help message and exit\n  \
                -V, --version         Show version information and exit\n\n\
              SUBCOMMANDS:\n  \
+               doctor [--json]       Check OS, terminal, lock, font, and update compatibility\n  \
                update [--check]      Update redpill (and powernap/matrix-nap aliases) from GitHub\n\n\
              EXAMPLES:\n  \
                powernap              # Turn off displays and stay awake until wake or Ctrl+C\n  \
@@ -260,6 +261,7 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    {name} [<duration>] [options]\n  \
                    {name} [options] [--] <command> [args...]\n  \
                    {name} powernap [<duration>]\n  \
+                   {name} doctor [--json]\n  \
                    {name} update [--check] [--version VER] [--force]\n\n\
                  DURATION:\n  \
                    <N>[s|m|h|d]          Run for N seconds (default), minutes, hours, or days\n                        \

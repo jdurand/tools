@@ -19,11 +19,16 @@ fn current_rex_block() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Extract the unique connected Rex app client ID from `rex client ls --json`.
+/// Extract the target connected Rex app client ID from `rex client ls --json`.
+///
+/// If exactly one connected `app` client exists, returns it. When multiple
+/// clients are attached (e.g. local desktop app + remote Tailscale iPad),
+/// prefers the unique local `unix`-transport app client if one exists.
 pub fn parse_single_app_client_id(json: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(json).ok()?;
     let clients = val.get("clients")?.as_array()?;
-    let mut matches = Vec::new();
+    let mut all_apps = Vec::new();
+    let mut local_apps = Vec::new();
     for client in clients {
         let kind = client
             .get("info")
@@ -35,16 +40,47 @@ pub fn parse_single_app_client_id(json: &str) -> Option<String> {
             .and_then(|c| c.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let transport = client
+            .get("principal")
+            .and_then(|p| p.get("transport"))
+            .and_then(|t| t.as_str());
         if kind == Some("app") && state == Some("connected") {
             if let Some(id) = id {
-                matches.push(id.to_string());
+                all_apps.push(id.to_string());
+                if transport == Some("unix") {
+                    local_apps.push(id.to_string());
+                }
             }
         }
     }
-    if matches.len() == 1 {
-        matches.pop()
+    if all_apps.len() == 1 {
+        all_apps.pop()
+    } else if local_apps.len() == 1 {
+        local_apps.pop()
     } else {
         None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RexClientProbe {
+    Ready(String),
+    NotInRex,
+    CliMissing,
+    AmbiguousOrDisconnected,
+}
+
+/// Non-mutating check of whether Rex font control can target a single Rex app client.
+pub fn probe_client_status() -> RexClientProbe {
+    let Some(block) = current_rex_block() else {
+        return RexClientProbe::NotInRex;
+    };
+    if !command_exists("rex") {
+        return RexClientProbe::CliMissing;
+    }
+    match resolve_rex_client(&block) {
+        Some(client_id) => RexClientProbe::Ready(client_id),
+        None => RexClientProbe::AmbiguousOrDisconnected,
     }
 }
 
@@ -212,7 +248,29 @@ mod tests {
             Some("client:01a2")
         );
 
-        // Ambiguous when two app clients are connected.
+        // Prefers the single local unix-transport app when a remote client is also connected.
+        let local_and_remote = r#"{
+            "clients": [
+                {
+                    "client_id": "c-mac",
+                    "info": { "kind": "app" },
+                    "principal": { "transport": "unix" },
+                    "connection_state": "connected"
+                },
+                {
+                    "client_id": "c-ipad",
+                    "info": { "kind": "app" },
+                    "principal": { "transport": "tailscale" },
+                    "connection_state": "connected"
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_single_app_client_id(local_and_remote).as_deref(),
+            Some("c-mac")
+        );
+
+        // Still ambiguous when two remote (or two local) app clients are connected.
         let two_apps = r#"{
             "clients": [
                 { "client_id": "c1", "info": { "kind": "app" }, "connection_state": "connected" },

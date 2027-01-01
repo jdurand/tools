@@ -29,6 +29,10 @@ impl SleepInhibitor for OmarchyInhibitor {
         "omarchy-idle"
     }
 
+    fn is_available(&self) -> bool {
+        command_exists("omarchy-toggle-idle")
+    }
+
     fn start(&mut self, _mode: InhibitMode, _duration: Option<Duration>, _reason: &str) -> bool {
         if !command_exists("omarchy-toggle-idle") {
             return false;

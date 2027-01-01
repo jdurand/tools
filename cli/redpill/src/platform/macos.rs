@@ -62,6 +62,10 @@ impl SleepInhibitor for CaffeinateInhibitor {
         "macos-caffeinate"
     }
 
+    fn is_available(&self) -> bool {
+        cfg!(target_os = "macos") && command_exists("caffeinate")
+    }
+
     fn start(&mut self, mode: InhibitMode, duration: Option<Duration>, _reason: &str) -> bool {
         if !command_exists("caffeinate") {
             return false;
@@ -195,6 +199,23 @@ fn resolve_sac_lock_symbol() -> Option<(*mut libc::c_void, SacLockFn)> {
         let func: SacLockFn = std::mem::transmute(sym);
         Some((handle, func))
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn has_native_sac_lock() -> bool {
+    let Some((handle, _)) = resolve_sac_lock_symbol() else {
+        return false;
+    };
+    // SAFETY: `handle` was returned by `dlopen` in `resolve_sac_lock_symbol`.
+    unsafe {
+        libc::dlclose(handle);
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_native_sac_lock() -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -350,6 +371,10 @@ fn frontmost_window_via_coregraphics() -> Option<String> {
 #[cfg(not(target_os = "macos"))]
 fn frontmost_window_via_coregraphics() -> Option<String> {
     None
+}
+
+pub fn has_coregraphics_focus() -> bool {
+    frontmost_window_via_coregraphics().is_some()
 }
 
 impl FocusTracker for MacFocusTracker {

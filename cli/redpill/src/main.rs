@@ -10,7 +10,8 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use redpill::{
-    cli::{parse_cli, BoldMode, CliAction, RunConfig, RunMode, ShimmerMode},
+    cli::{parse_cli, BoldMode, CliAction, InvokedAs, RunConfig, RunMode, ShimmerMode},
+    doctor,
     exec::run_exec,
     font_size::FontSizeGuard,
     inhibitor::{InhibitMode, InhibitorGuard},
@@ -319,6 +320,26 @@ fn main() -> ExitCode {
             Ok(update::UpdateCommand::Run(req)) => ExitCode::from(update::run_update(req) as u8),
             Err(msg) => {
                 eprintln!("{}: {msg}", update::invoked_name());
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    if let Some(res) = doctor::parse_doctor(&argv) {
+        let invoked = argv
+            .first()
+            .map(|s| InvokedAs::from_arg0(s))
+            .unwrap_or(InvokedAs::Redpill);
+        return match res {
+            Ok(doctor::DoctorCommand::Help) => {
+                println!("{}", doctor::help_text(invoked));
+                ExitCode::SUCCESS
+            }
+            Ok(doctor::DoctorCommand::Run(opts)) => {
+                ExitCode::from(doctor::run_doctor(invoked, opts) as u8)
+            }
+            Err(msg) => {
+                eprintln!("{}: {msg}", invoked.as_str());
                 ExitCode::from(2)
             }
         };
