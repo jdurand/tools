@@ -61,10 +61,11 @@ pub enum ShimmerMode {
     Off,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunMode {
     Matrix,
     Powernap,
+    Exec(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +84,7 @@ pub struct RunConfig {
     pub message: Option<String>,
     pub screensaver: bool,
     pub lock: bool,
+    pub keep_display: bool,
     pub font_size: Option<FontSizeSpec>,
 }
 
@@ -174,6 +176,10 @@ struct RawArgs {
     #[arg(long = "blank", alias = "display-off", action = ArgAction::SetTrue)]
     blank: bool,
 
+    /// Also keep displays awake while running a wrapped command (default: system only)
+    #[arg(short = 'd', long = "keep-display", action = ArgAction::SetTrue)]
+    keep_display: bool,
+
     /// Show version information
     #[arg(short = 'V', long = "version", action = ArgAction::SetTrue)]
     version: bool,
@@ -252,6 +258,7 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                 "{name} — Matrix-style screensaver that keeps your device awake\n\n\
                  USAGE:\n  \
                    {name} [<duration>] [options]\n  \
+                   {name} [options] [--] <command> [args...]\n  \
                    {name} powernap [<duration>]\n  \
                    {name} update [--check] [--version VER] [--force]\n\n\
                  DURATION:\n  \
@@ -277,7 +284,8 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                                          Disable trail glyph shimmer (stationary trails)\n  \
                    -M, --message <text>  Display a centered message over the rain\n  \
                    --no-screensaver      Stay open on keypress (q/Esc/Ctrl+C to exit; live keys)\n  \
-                   --lock                Lock screen when terminal loses focus or duration expires\n  \
+                   --lock                Lock screen on focus loss, timeout, or command completion\n  \
+                   -d, --keep-display    Also prevent display sleep when wrapping a command\n  \
                    --blank, --display-off\n                        \
                                          Turn off displays while keeping the system awake (powernap)\n  \
                    -V, --version         Show version information and exit\n  \
@@ -287,6 +295,8 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    {name} 15m --color green      # Green matrix for 15 minutes\n  \
                    {name} --rainbow --lock       # Rainbow matrix; lock when focus changes\n  \
                    {name} 1h --ascii             # Classic ASCII matrix for 1 hour\n  \
+                   {name} brew install xyz -y    # Stay awake while running an interactive command\n  \
+                   {name} --lock -- cargo test   # Stay awake during command, then lock screen\n  \
                    {name} --blank 30m            # Turn off displays, stay awake for 30 minutes"
             )
         }
@@ -384,6 +394,77 @@ fn resolve_shimmer(argv: &[String], raw: &RawArgs) -> ShimmerMode {
     }
 }
 
+fn flag_takes_value(arg: &str) -> bool {
+    if matches!(
+        arg,
+        "-C" | "--color" | "--font-size" | "-u" | "--speed" | "-M" | "--message"
+    ) {
+        return true;
+    }
+    // Scan a short-option cluster and stop at the first value-taking option.
+    // Only consume the next argv token if nothing is attached after that option
+    // (e.g. `-sC green` consumes `green`, whereas `-Mmenu` already has `menu` attached).
+    if let Some(cluster) = arg.strip_prefix('-') {
+        if !cluster.starts_with('-') && !cluster.is_empty() {
+            let mut chars = cluster.chars();
+            while let Some(ch) = chars.next() {
+                if matches!(ch, 'C' | 'u' | 'M') {
+                    return chars.next().is_none();
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Split argv into `(redpill_argv, optional_command)`.
+///
+/// Supports both explicit `-- <cmd> [args...]` and natural invocation like
+/// `redpill brew install xyz -y` or `redpill --lock brew install xyz -y`:
+/// once a positional token is not a duration, it and every following token
+/// (including flags like `-y` or `--help`) belong verbatim to the child command.
+fn split_command_args(argv: &[String]) -> (Vec<String>, Option<Vec<String>>) {
+    let mut redpill_args = Vec::with_capacity(argv.len());
+    if let Some(arg0) = argv.first() {
+        redpill_args.push(arg0.clone());
+    }
+
+    let mut i = 1usize;
+    let mut saw_duration = false;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if arg == "--" {
+            let cmd = argv[i + 1..].to_vec();
+            return (redpill_args, if cmd.is_empty() { None } else { Some(cmd) });
+        }
+        if flag_takes_value(arg) {
+            redpill_args.push(arg.clone());
+            if let Some(val) = argv.get(i + 1) {
+                redpill_args.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            redpill_args.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if !saw_duration && parse_duration(arg).is_ok() {
+            saw_duration = true;
+            redpill_args.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        // First non-duration positional argument starts the wrapped command.
+        return (redpill_args, Some(argv[i..].to_vec()));
+    }
+
+    (redpill_args, None)
+}
+
 pub fn parse_cli(argv: &[String]) -> Result<CliAction, String> {
     parse_cli_with_default_color(argv, default_theme_color())
 }
@@ -398,12 +479,19 @@ pub fn parse_cli_with_default_color(
         .unwrap_or(InvokedAs::Redpill);
 
     // Support `redpill powernap [<duration>]` as a subcommand alias for `--blank`.
-    let mut effective_argv = argv.to_vec();
+    let mut pre_argv = argv.to_vec();
     let mut forced_powernap = invoked == InvokedAs::Powernap;
-    if effective_argv.get(1).map(String::as_str) == Some("powernap") {
+    if pre_argv.get(1).map(String::as_str) == Some("powernap") {
         forced_powernap = true;
-        effective_argv.remove(1);
+        pre_argv.remove(1);
     }
+
+    // Only split wrapped commands when not explicitly in powernap mode.
+    let (effective_argv, command) = if forced_powernap {
+        (pre_argv, None)
+    } else {
+        split_command_args(&pre_argv)
+    };
 
     let raw = RawArgs::try_parse_from(&effective_argv).map_err(|e| e.to_string())?;
 
@@ -442,7 +530,20 @@ pub fn parse_cli_with_default_color(
         None => None,
     };
 
-    let mode = if forced_powernap || raw.blank {
+    let mode = if let Some(cmd) = command {
+        if raw.blank {
+            return Err(
+                "--blank cannot be combined with a command (run `redpill <command>` to keep the system awake interactively)".into(),
+            );
+        }
+        if duration.is_some() {
+            return Err(
+                "cannot combine a duration with a command (use `redpill [--] <command> [args...]`)"
+                    .into(),
+            );
+        }
+        RunMode::Exec(cmd)
+    } else if forced_powernap || raw.blank {
         if raw.lock {
             return Err("--lock is not supported in powernap/--blank mode".into());
         }
@@ -473,6 +574,7 @@ pub fn parse_cli_with_default_color(
         message: raw.message,
         screensaver,
         lock: raw.lock,
+        keep_display: raw.keep_display,
         font_size,
     }))
 }
@@ -627,6 +729,81 @@ mod tests {
         assert!(parse_cli_with_default_color(
             &args(&["redpill", "--blank", "--lock"]),
             MatrixColor::Cyan
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_wrapped_command_with_and_without_separator() {
+        let CliAction::Run(cfg) = parse_cli_with_default_color(
+            &args(&["redpill", "brew", "install", "xyz", "-y"]),
+            MatrixColor::Cyan,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cfg.mode,
+            RunMode::Exec(args(&["brew", "install", "xyz", "-y"]))
+        );
+        assert!(!cfg.keep_display);
+        assert!(!cfg.lock);
+
+        let CliAction::Run(cfg) = parse_cli_with_default_color(
+            &args(&[
+                "redpill",
+                "-d",
+                "--lock",
+                "cargo",
+                "test",
+                "--",
+                "--nocapture",
+            ]),
+            MatrixColor::Cyan,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cfg.mode,
+            RunMode::Exec(args(&["cargo", "test", "--", "--nocapture"]))
+        );
+        assert!(cfg.keep_display);
+        assert!(cfg.lock);
+
+        // Explicit `--` lets even `--help` or duration-like tokens go to the command.
+        let CliAction::Run(cfg) = parse_cli_with_default_color(
+            &args(&["redpill", "--", "brew", "--help"]),
+            MatrixColor::Cyan,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.mode, RunMode::Exec(args(&["brew", "--help"])));
+
+        // Attached short-option value ending in 'u'/'C'/'M' must not consume the command.
+        let CliAction::Run(cfg) = parse_cli_with_default_color(
+            &args(&["redpill", "-Mmenu", "echo", "hello"]),
+            MatrixColor::Cyan,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.message.as_deref(), Some("menu"));
+        assert_eq!(cfg.mode, RunMode::Exec(args(&["echo", "hello"])));
+    }
+
+    #[test]
+    fn rejects_blank_or_duration_combined_with_command() {
+        assert!(parse_cli_with_default_color(
+            &args(&["redpill", "--blank", "brew", "install", "xyz"]),
+            MatrixColor::Cyan,
+        )
+        .is_err());
+
+        assert!(parse_cli_with_default_color(
+            &args(&["redpill", "10m", "brew", "install", "xyz"]),
+            MatrixColor::Cyan,
         )
         .is_err());
     }

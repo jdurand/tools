@@ -63,6 +63,8 @@ impl SleepInhibitor for CaffeinateInhibitor {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            // Isolate caffeinate from terminal-generated Ctrl+C (SIGINT) sent to
+            // the foreground process group when wrapping interactive commands.
             cmd.process_group(0);
         }
         if let Ok(child) = cmd.spawn() {

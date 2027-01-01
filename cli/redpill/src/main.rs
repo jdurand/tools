@@ -11,6 +11,7 @@ use crossterm::{
 };
 use redpill::{
     cli::{parse_cli, BoldMode, CliAction, RunConfig, RunMode, ShimmerMode},
+    exec::run_exec,
     font_size::FontSizeGuard,
     inhibitor::{InhibitMode, InhibitorGuard},
     lock::{trigger_lock, FocusMonitor},
@@ -337,6 +338,31 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Run(cfg) => {
+            if let RunMode::Exec(cmd) = &cfg.mode {
+                let inhibit_mode = if cfg.keep_display {
+                    InhibitMode::DisplayAndSystem
+                } else {
+                    InhibitMode::SystemOnly
+                };
+                let outcome = run_exec(
+                    cmd,
+                    inhibit_mode,
+                    cfg.invoked.as_str(),
+                    cfg.invoked.as_str(),
+                );
+                let mut exit_code = outcome.exit_code;
+                if cfg.lock && outcome.completed_normally {
+                    if let Err(err) = trigger_lock() {
+                        eprintln!("{}: {err}", cfg.invoked.as_str());
+                        if exit_code == 0 {
+                            exit_code = 1;
+                        }
+                    }
+                }
+                update::print_cached_notice();
+                return ExitCode::from((exit_code & 0xff) as u8);
+            }
+
             let signals = register_signals();
             let result = match cfg.mode {
                 RunMode::Matrix => run_matrix(&cfg, &signals),
@@ -354,6 +380,7 @@ fn main() -> ExitCode {
                     }
                     run_powernap(cfg.duration, cfg.invoked.as_str(), stop)
                 }
+                RunMode::Exec(_) => unreachable!(),
             };
             update::print_cached_notice();
             match result {
