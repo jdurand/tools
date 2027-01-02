@@ -1,7 +1,7 @@
 //! Command-line parsing, duration parsing, and invocation-mode resolution.
 
 use crate::font_size::{parse_font_size, FontSizeSpec};
-use crate::theme::{default_theme_color, MatrixColor};
+use crate::theme::{default_theme_color, supports_truecolor, MatrixColor};
 use clap::{ArgAction, Parser};
 use std::path::Path;
 use std::str::FromStr;
@@ -78,6 +78,8 @@ pub struct RunConfig {
     pub bold: BoldMode,
     pub charset: CharsetPreference,
     pub async_scroll: bool,
+    pub fade: bool,
+    pub truecolor: bool,
     pub speed: u8,
     pub old_style: bool,
     pub shimmer: ShimmerMode,
@@ -139,6 +141,14 @@ struct RawArgs {
     /// Synchronous scroll (uniform speed across all columns; default is async)
     #[arg(long = "sync", alias = "no-async", action = ArgAction::SetTrue)]
     sync_scroll: bool,
+
+    /// Disable tail brightness fade (flat trail brightness)
+    #[arg(long = "no-fade", action = ArgAction::SetTrue)]
+    no_fade: bool,
+
+    /// Use terminal ANSI 16-color intensity tiers instead of 24-bit RGB gradients
+    #[arg(long = "no-truecolor", alias = "ansi", action = ArgAction::SetTrue)]
+    no_truecolor: bool,
 
     /// Scroll speed 0-10 (0 slowest, 10 fastest, default 7)
     #[arg(short = 'u', long = "speed", value_name = "0-10", default_value_t = 7)]
@@ -279,6 +289,9 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    -B, --all-bold        All bold characters\n  \
                    -n, --no-bold         Disable bold characters\n  \
                    --sync, --no-async    Synchronous scroll (uniform speed across all columns)\n  \
+                   --no-fade             Disable tail brightness fade (flat trails)\n  \
+                   --no-truecolor, --ansi\n                        \
+                                         Use ANSI palette colors instead of 24-bit RGB shading\n  \
                    -u, --speed <0-10>    Scroll speed: 0 slowest, 10 fastest (default: 7)\n  \
                    -o, --old-style       Old-style scrolling\n  \
                    -k, --changes         Lively glyph mutation while scrolling (default: subtle shimmer)\n  \
@@ -468,12 +481,20 @@ fn split_command_args(argv: &[String]) -> (Vec<String>, Option<Vec<String>>) {
 }
 
 pub fn parse_cli(argv: &[String]) -> Result<CliAction, String> {
-    parse_cli_with_default_color(argv, default_theme_color())
+    parse_cli_with_defaults(argv, default_theme_color(), supports_truecolor())
 }
 
 pub fn parse_cli_with_default_color(
     argv: &[String],
     default_color: MatrixColor,
+) -> Result<CliAction, String> {
+    parse_cli_with_defaults(argv, default_color, supports_truecolor())
+}
+
+pub fn parse_cli_with_defaults(
+    argv: &[String],
+    default_color: MatrixColor,
+    default_truecolor: bool,
 ) -> Result<CliAction, String> {
     let invoked = argv
         .first()
@@ -567,6 +588,8 @@ pub fn parse_cli_with_default_color(
         bold,
         charset,
         async_scroll: !raw.sync_scroll,
+        fade: !raw.no_fade,
+        truecolor: !raw.no_truecolor && default_truecolor,
         speed: raw.speed,
         old_style: raw.old_style,
         shimmer,
@@ -612,6 +635,7 @@ mod tests {
         assert_eq!(cfg.bold, BoldMode::Occasional);
         assert_eq!(cfg.charset, CharsetPreference::Auto);
         assert!(cfg.async_scroll);
+        assert!(cfg.fade);
         assert_eq!(cfg.speed, 7);
         assert_eq!(cfg.shimmer, ShimmerMode::Subtle);
         assert!(cfg.screensaver);
@@ -736,6 +760,44 @@ mod tests {
                 "expected {flag} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn fade_and_truecolor_opt_out_flags() {
+        let CliAction::Run(cfg) =
+            parse_cli_with_defaults(&args(&["redpill"]), MatrixColor::Green, true).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(cfg.fade);
+        assert!(cfg.truecolor);
+
+        let CliAction::Run(cfg) =
+            parse_cli_with_defaults(&args(&["redpill"]), MatrixColor::Green, false).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(!cfg.truecolor);
+
+        let CliAction::Run(cfg) = parse_cli_with_defaults(
+            &args(&["redpill", "--no-fade", "--no-truecolor"]),
+            MatrixColor::Green,
+            true,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(!cfg.fade);
+        assert!(!cfg.truecolor);
+
+        let CliAction::Run(cfg) =
+            parse_cli_with_defaults(&args(&["redpill", "--ansi"]), MatrixColor::Green, true)
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(cfg.fade);
+        assert!(!cfg.truecolor);
     }
 
     #[test]

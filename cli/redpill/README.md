@@ -36,10 +36,11 @@ redpill 15m --color green      # Green matrix for 15 minutes
 redpill --rainbow --lock       # Rainbow matrix; lock screen on focus loss or exit
 redpill 1h --ascii             # Classic ASCII matrix for 1 hour
 redpill --font-size -4         # Temporarily shrink terminal font size, restore on exit
-redpill --no-screensaver       # Interactive mode (q/Esc/Ctrl+C exits; 0-9 speed, a async, k shimmer, b/B/n bold, r rainbow, p pause)
+redpill --no-screensaver       # Interactive mode (q/Esc/Ctrl+C exits; 0-9 speed, a async, f fade, k shimmer, b/B/n bold, r rainbow, p pause)
 redpill -k -M "Wake up, Neo"   # Intense glyph mutation with a centered message overlay
 redpill --static               # Stationary trails (disable default subtle shimmer)
 redpill --sync                 # Uniform column speed (disable default async scroll)
+redpill --no-fade --ansi       # Flat brightness with terminal ANSI palette colors
 redpill brew install xyz -y    # Stay awake while running a task (interactive prompts & Ctrl+C pass through)
 redpill -d -- cargo test       # Keep both system and display awake while running a command
 redpill --lock brew upgrade    # Stay awake during command, then lock screen when it finishes
