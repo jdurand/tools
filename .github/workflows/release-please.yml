@@ -53,6 +53,20 @@ jobs:
         run: |
           RELEASE_TAG="$MUX_RELEASE_TAG" .github/scripts/guard-major-release.sh
           PACKAGE_PATH=cli/redpill COMPONENT=redpill TAG_PREFIX=redpill-v RELEASE_TAG="$REDPILL_RELEASE_TAG" .github/scripts/guard-major-release.sh
+      - name: Rewrite release-please PR links from issues to pull
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MUX_RELEASE_TAG: ${{ steps.release.outputs['cli/mux--tag_name'] }}
+          REDPILL_RELEASE_TAG: ${{ steps.release.outputs['cli/redpill--tag_name'] }}
+        run: |
+          tags=()
+          [ -n "$MUX_RELEASE_TAG" ] && tags+=("$MUX_RELEASE_TAG")
+          [ -n "$REDPILL_RELEASE_TAG" ] && tags+=("$REDPILL_RELEASE_TAG")
+          if [ "${#tags[@]}" -gt 0 ]; then
+            python3 .github/scripts/fix_release_pr_links.py --repo "${GITHUB_REPOSITORY}" --release-tags "${tags[@]}"
+          else
+            python3 .github/scripts/fix_release_pr_links.py --repo "${GITHUB_REPOSITORY}"
+          fi
 
   build-mux:
     name: Build and attach mux binaries
