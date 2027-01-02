@@ -78,6 +78,7 @@ pub struct RunConfig {
     pub bold: BoldMode,
     pub charset: CharsetPreference,
     pub async_scroll: bool,
+    pub fractional_speed: bool,
     pub fade: bool,
     pub depth: bool,
     pub truecolor: bool,
@@ -142,6 +143,14 @@ struct RawArgs {
     /// Synchronous scroll (uniform speed across all columns; default is async)
     #[arg(long = "sync", alias = "no-async", action = ArgAction::SetTrue)]
     sync_scroll: bool,
+
+    /// Use classic 3-tier integer column speeds instead of fractional speeds
+    #[arg(
+        long = "no-fractional",
+        alias = "discrete-speed",
+        action = ArgAction::SetTrue
+    )]
+    no_fractional: bool,
 
     /// Disable tail brightness fade (flat trail brightness)
     #[arg(long = "no-fade", action = ArgAction::SetTrue)]
@@ -294,6 +303,8 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    -B, --all-bold        All bold characters\n  \
                    -n, --no-bold         Disable bold characters\n  \
                    --sync, --no-async    Synchronous scroll (uniform speed across all columns)\n  \
+                   --no-fractional, --discrete-speed\n                        \
+                                         Use 3-tier discrete column speeds instead of fractional\n  \
                    --no-fade             Disable tail brightness fade (flat trails)\n  \
                    --no-depth            Disable speed-linked depth brightness\n  \
                    --no-truecolor, --ansi\n                        \
@@ -594,6 +605,7 @@ pub fn parse_cli_with_defaults(
         bold,
         charset,
         async_scroll: !raw.sync_scroll,
+        fractional_speed: !raw.no_fractional,
         fade: !raw.no_fade,
         depth: !raw.no_depth,
         truecolor: !raw.no_truecolor && default_truecolor,
@@ -642,6 +654,7 @@ mod tests {
         assert_eq!(cfg.bold, BoldMode::Occasional);
         assert_eq!(cfg.charset, CharsetPreference::Auto);
         assert!(cfg.async_scroll);
+        assert!(cfg.fractional_speed);
         assert!(cfg.fade);
         assert!(cfg.depth);
         assert_eq!(cfg.speed, 7);
@@ -815,6 +828,16 @@ mod tests {
             panic!("expected Run");
         };
         assert!(!cfg.depth);
+
+        for flag in ["--no-fractional", "--discrete-speed"] {
+            let CliAction::Run(cfg) =
+                parse_cli_with_default_color(&args(&["redpill", flag]), MatrixColor::Green)
+                    .unwrap()
+            else {
+                panic!("expected Run for {flag}");
+            };
+            assert!(!cfg.fractional_speed, "expected discrete mode for {flag}");
+        }
     }
 
     #[test]
