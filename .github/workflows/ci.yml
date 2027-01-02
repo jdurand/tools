@@ -85,6 +85,7 @@ jobs:
           bash .github/scripts/tests/ci_targets_test.sh
           python3 .github/scripts/tests/release_cli_workflow_test.py
           python3 .github/scripts/tests/retry_release_builds_test.py
+          python3 .github/scripts/tests/fix_release_pr_links_test.py
           python3 .github/scripts/tests/ci_workflow_test.py
 
   lib-update:

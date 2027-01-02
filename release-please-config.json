@@ -12,6 +12,7 @@
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": false,
       "exclude-paths": [
+        "cli/mux/CHANGELOG.md",
         "cli/mux/scripts",
         "cli/mux/tests"
       ],
@@ -41,6 +42,7 @@
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": false,
       "exclude-paths": [
+        "cli/redpill/CHANGELOG.md",
         "cli/redpill/scripts",
         "cli/redpill/tests"
       ],
