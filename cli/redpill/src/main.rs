@@ -124,6 +124,7 @@ fn handle_interactive_key(field: &mut MatrixField, key: KeyEvent) -> bool {
         }
         KeyCode::Char('a') => field.toggle_async(),
         KeyCode::Char('f') => field.opts.fade = !field.opts.fade,
+        KeyCode::Char('d') => field.opts.depth = !field.opts.depth,
         KeyCode::Char('b') => field.opts.bold = BoldMode::Occasional,
         KeyCode::Char('B') => field.opts.bold = BoldMode::All,
         KeyCode::Char('n') => field.opts.bold = BoldMode::None,
@@ -216,6 +217,7 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
             charset: Charset::resolve(cfg.charset),
             async_scroll: cfg.async_scroll,
             fade: cfg.fade,
+            depth: cfg.depth,
             truecolor: cfg.truecolor,
             terminal_colors,
             speed: cfg.speed,

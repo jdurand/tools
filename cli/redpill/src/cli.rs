@@ -79,6 +79,7 @@ pub struct RunConfig {
     pub charset: CharsetPreference,
     pub async_scroll: bool,
     pub fade: bool,
+    pub depth: bool,
     pub truecolor: bool,
     pub speed: u8,
     pub old_style: bool,
@@ -145,6 +146,10 @@ struct RawArgs {
     /// Disable tail brightness fade (flat trail brightness)
     #[arg(long = "no-fade", action = ArgAction::SetTrue)]
     no_fade: bool,
+
+    /// Disable speed-linked depth brightness (uniform column brightness)
+    #[arg(long = "no-depth", action = ArgAction::SetTrue)]
+    no_depth: bool,
 
     /// Use terminal ANSI 16-color intensity tiers instead of 24-bit RGB gradients
     #[arg(long = "no-truecolor", alias = "ansi", action = ArgAction::SetTrue)]
@@ -290,6 +295,7 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    -n, --no-bold         Disable bold characters\n  \
                    --sync, --no-async    Synchronous scroll (uniform speed across all columns)\n  \
                    --no-fade             Disable tail brightness fade (flat trails)\n  \
+                   --no-depth            Disable speed-linked depth brightness\n  \
                    --no-truecolor, --ansi\n                        \
                                          Use ANSI palette colors instead of 24-bit RGB shading\n  \
                    -u, --speed <0-10>    Scroll speed: 0 slowest, 10 fastest (default: 7)\n  \
@@ -589,6 +595,7 @@ pub fn parse_cli_with_defaults(
         charset,
         async_scroll: !raw.sync_scroll,
         fade: !raw.no_fade,
+        depth: !raw.no_depth,
         truecolor: !raw.no_truecolor && default_truecolor,
         speed: raw.speed,
         old_style: raw.old_style,
@@ -636,6 +643,7 @@ mod tests {
         assert_eq!(cfg.charset, CharsetPreference::Auto);
         assert!(cfg.async_scroll);
         assert!(cfg.fade);
+        assert!(cfg.depth);
         assert_eq!(cfg.speed, 7);
         assert_eq!(cfg.shimmer, ShimmerMode::Subtle);
         assert!(cfg.screensaver);
@@ -797,7 +805,16 @@ mod tests {
             panic!("expected Run");
         };
         assert!(cfg.fade);
+        assert!(cfg.depth);
         assert!(!cfg.truecolor);
+
+        let CliAction::Run(cfg) =
+            parse_cli_with_default_color(&args(&["redpill", "--no-depth"]), MatrixColor::Green)
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(!cfg.depth);
     }
 
     #[test]
