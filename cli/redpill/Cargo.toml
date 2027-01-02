@@ -12,6 +12,7 @@ path = "src/main.rs"
 [lib]
 name = "redpill"
 path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 anyhow = "1.0"

@@ -160,6 +160,12 @@ fn run_update_inner(req: UpdateRequest) -> cli_update::Result<i32> {
                 release.version,
                 dest.display()
             );
+            if crate::screensaver::is_installed() {
+                println!(
+                    "Hint: run `{} screensaver update` to update your installed OS screensaver.",
+                    invoked_name()
+                );
+            }
             Ok(0)
         }
     }

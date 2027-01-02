@@ -1,11 +1,13 @@
 pub mod cli;
 pub mod doctor;
 pub mod exec;
+pub mod ffi;
 pub mod font_size;
 pub mod inhibitor;
 pub mod lock;
 pub mod matrix;
 pub mod platform;
 pub mod powernap;
+pub mod screensaver;
 pub mod theme;
 pub mod update;

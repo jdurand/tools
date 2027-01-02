@@ -182,6 +182,7 @@ jobs:
           PACKAGE_DIR: ${{ needs.verify.outputs.package_dir }}
           BINARY: ${{ needs.verify.outputs.binary }}
           TAG_PREFIX: ${{ needs.verify.outputs.tag_prefix }}
+          TOOL: ${{ needs.verify.outputs.tool }}
         run: |
           set -euo pipefail
           ver="${{ needs.verify.outputs.version }}"
@@ -195,6 +196,10 @@ jobs:
             tar -C "$stage" -czf "$name" "$BINARY"
             echo "packed ${name}"
           done
+          if [ "$TOOL" = "redpill" ]; then
+            saver_tar="${PWD}/${TAG_PREFIX}${ver}-macos-screensaver.tar.gz"
+            "${PACKAGE_DIR}/saver/build.sh" --universal --tarball "$saver_tar"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ needs.verify.outputs.tool }}-aarch64-apple-darwin
@@ -204,6 +209,12 @@ jobs:
         with:
           name: ${{ needs.verify.outputs.tool }}-x86_64-apple-darwin
           path: ${{ needs.verify.outputs.tag_prefix }}*-x86_64-apple-darwin.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.verify.outputs.tool == 'redpill' }}
+        with:
+          name: ${{ needs.verify.outputs.tool }}-macos-screensaver
+          path: ${{ needs.verify.outputs.tag_prefix }}*-macos-screensaver.tar.gz
           if-no-files-found: error
 
   release:
@@ -231,9 +242,13 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          expected_archives=4
+          if [ "$TOOL" = "redpill" ]; then
+            expected_archives=5
+          fi
           files=("${TAG_PREFIX}${VERSION}-"*.tar.gz)
-          if [ "${#files[@]}" -ne 4 ]; then
-            printf 'expected 4 archives, found %s\n' "${#files[@]}" >&2
+          if [ "${#files[@]}" -ne "$expected_archives" ]; then
+            printf 'expected %s archives, found %s\n' "$expected_archives" "${#files[@]}" >&2
             exit 1
           fi
           sha256sum "${files[@]}" > SHA256SUMS
@@ -280,15 +295,20 @@ jobs:
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          TOOL: ${{ needs.verify.outputs.tool }}
           TAG_PREFIX: ${{ needs.verify.outputs.tag_prefix }}
           TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          expected_archives=4
+          if [ "$TOOL" = "redpill" ]; then
+            expected_archives=5
+          fi
           files=("${TAG_PREFIX}${VERSION}-"*.tar.gz)
-          if [ "${#files[@]}" -ne 4 ]; then
-            printf 'expected 4 archives, found %s\n' "${#files[@]}" >&2
+          if [ "${#files[@]}" -ne "$expected_archives" ]; then
+            printf 'expected %s archives, found %s\n' "$expected_archives" "${#files[@]}" >&2
             exit 1
           fi
           if [ ! -f SHA256SUMS ]; then

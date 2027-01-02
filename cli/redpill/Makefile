@@ -1,6 +1,6 @@
 # Makefile for redpill
 
-.PHONY: build build-release build-debug clean install uninstall test doctor preview check format run help
+.PHONY: build build-release build-debug clean install uninstall test doctor preview screensaver check format run help
 
 build: build-release
 
@@ -47,6 +47,9 @@ doctor: build-release
 preview:
 	./scripts/preview.sh
 
+screensaver:
+	./saver/build.sh
+
 check:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
@@ -71,6 +74,7 @@ help:
 	@echo "  test           - Run test suite"
 	@echo "  doctor         - Run system compatibility diagnostics"
 	@echo "  preview        - Record PTY screenshots and video (macOS)"
+	@echo "  screensaver    - Build Redpill.saver macOS screen saver bundle"
 	@echo "  check          - Run rustfmt --check and clippy"
 	@echo "  format         - Format code with rustfmt"
 	@echo "  run            - Build and run redpill"

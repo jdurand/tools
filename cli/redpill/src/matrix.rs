@@ -476,6 +476,11 @@ impl MatrixField {
         self.compose_frame();
     }
 
+    /// Return `(cols, rows)` of the active grid.
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.cols, self.rows)
+    }
+
     fn compose_frame(&mut self) {
         self.curr.fill(Cell::BLANK);
         let rainbow = self.opts.rainbow;
