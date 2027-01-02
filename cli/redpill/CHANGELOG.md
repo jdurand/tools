@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/jdurand/tools/compare/redpill-v0.4.0...redpill-v0.4.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **redpill:** allow Rex font zoom when already at default size ([#40](https://github.com/jdurand/tools/issues/40)) ([dd8dbad](https://github.com/jdurand/tools/commit/dd8dbad9bd20426c43b5c9c0fc10f29b8bea2158))
+
 ## [0.4.0](https://github.com/jdurand/tools/compare/redpill-v0.3.0...redpill-v0.4.0) (2027-01-02)
 
 
