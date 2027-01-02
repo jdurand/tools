@@ -1,6 +1,6 @@
 # Makefile for redpill
 
-.PHONY: build build-release build-debug clean install uninstall test doctor check format run help
+.PHONY: build build-release build-debug clean install uninstall test doctor preview check format run help
 
 build: build-release
 
@@ -44,6 +44,9 @@ test:
 doctor: build-release
 	./bin/redpill doctor
 
+preview:
+	./scripts/preview.sh
+
 check:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
@@ -67,6 +70,7 @@ help:
 	@echo "  uninstall      - Remove from ~/.local/bin (PREFIX override)"
 	@echo "  test           - Run test suite"
 	@echo "  doctor         - Run system compatibility diagnostics"
+	@echo "  preview        - Record PTY screenshots and video (macOS)"
 	@echo "  check          - Run rustfmt --check and clippy"
 	@echo "  format         - Format code with rustfmt"
 	@echo "  run            - Build and run redpill"

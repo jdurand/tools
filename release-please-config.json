@@ -41,6 +41,7 @@
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": false,
       "exclude-paths": [
+        "cli/redpill/scripts",
         "cli/redpill/tests"
       ],
       "draft": true,
