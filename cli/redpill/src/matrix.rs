@@ -148,6 +148,16 @@ impl Column {
         self.spawning_remaining = self.spawning_remaining.min(self.length);
         self.exiting_length = 0;
     }
+
+    /// Normalized depth gain in `0.38..=1.0` based on column speed:
+    /// fast columns read as bright foreground, slow columns as dim background.
+    fn depth_gain(&self) -> f32 {
+        match self.speed {
+            0 | 1 => 1.0,
+            2 => 0.69,
+            _ => 0.38,
+        }
+    }
 }
 
 fn random_stream_length(rows: usize, rng: &mut fastrand::Rng) -> usize {
@@ -201,6 +211,7 @@ pub struct MatrixOptions {
     pub charset: Charset,
     pub async_scroll: bool,
     pub fade: bool,
+    pub depth: bool,
     pub truecolor: bool,
     pub terminal_colors: TerminalColors,
     pub speed: u8,
@@ -340,6 +351,7 @@ impl MatrixField {
         let rainbow = self.opts.rainbow;
         let bold_mode = self.opts.bold;
         let fade_enabled = self.opts.fade;
+        let depth_enabled = self.opts.depth;
         let truecolor = self.opts.truecolor;
         let term_colors = self.opts.terminal_colors;
         let bg_rgb = term_colors.bg_rgb();
@@ -350,6 +362,8 @@ impl MatrixField {
             if x >= self.cols {
                 break;
             }
+
+            let depth_gain = if depth_enabled { col.depth_gain() } else { 1.0 };
 
             // Walk contiguous runs so each glyph knows its normalized position along its trail.
             let mut y = 0;
@@ -403,6 +417,7 @@ impl MatrixField {
                             col.heads[row],
                             fade_enabled,
                             fade_t,
+                            depth_gain,
                             bold_mode,
                             col.bolds[row],
                         ),
@@ -411,6 +426,7 @@ impl MatrixField {
                             col.heads[row],
                             fade_enabled,
                             fade_t,
+                            depth_gain,
                             bold_mode,
                             col.bolds[row],
                         ),
@@ -542,18 +558,32 @@ fn shade_truecolor_cell(
     is_head: bool,
     fade_enabled: bool,
     fade_t: f32,
+    depth_gain: f32,
     bold_mode: BoldMode,
     occasional_bold: bool,
 ) -> (Color, Intensity) {
     if is_head {
-        let intensity = if matches!(bold_mode, BoldMode::None) {
-            Intensity::Normal
+        let (head_gain, raw_mix, head_bold) = if depth_gain >= 0.78 {
+            (1.0, 0.84, true)
+        } else if depth_gain >= 0.56 {
+            (0.86, 0.48, true)
         } else {
-            Intensity::Bold
+            (0.62, 0.14, false)
         };
-        let head_mix = if light_bg { 0.72 } else { 0.84 };
+        let head_mix = if light_bg { raw_mix * 0.85 } else { raw_mix };
+        let intensity = match bold_mode {
+            BoldMode::All => Intensity::Bold,
+            BoldMode::None => Intensity::Normal,
+            BoldMode::Occasional => {
+                if head_bold {
+                    Intensity::Bold
+                } else {
+                    Intensity::Normal
+                }
+            }
+        };
         return (
-            blend_rgb(bg_rgb, base_rgb, 1.0, head_mix, light_bg),
+            blend_rgb(bg_rgb, base_rgb, head_gain, head_mix, light_bg),
             intensity,
         );
     }
@@ -563,13 +593,14 @@ fn shade_truecolor_cell(
     } else {
         1.0
     };
-    let fg = blend_rgb(bg_rgb, base_rgb, trail_gain, 0.0, light_bg);
+    let gain = (trail_gain * depth_gain).clamp(0.03, 1.0);
+    let fg = blend_rgb(bg_rgb, base_rgb, gain, 0.0, light_bg);
 
     let intensity = match bold_mode {
         BoldMode::All => Intensity::Bold,
         BoldMode::None => Intensity::Normal,
         BoldMode::Occasional => {
-            if occasional_bold && trail_gain >= 0.55 {
+            if occasional_bold && trail_gain >= 0.55 && depth_gain >= 0.65 {
                 Intensity::Bold
             } else {
                 Intensity::Normal
@@ -584,10 +615,14 @@ fn shade_ansi_cell(
     is_head: bool,
     fade_enabled: bool,
     fade_t: f32,
+    depth_gain: f32,
     bold_mode: BoldMode,
     occasional_bold: bool,
 ) -> (Color, Intensity) {
     if is_head {
+        if depth_gain < 0.56 && !matches!(bold_mode, BoldMode::All) {
+            return (body_color, Intensity::Normal);
+        }
         let intensity = if matches!(bold_mode, BoldMode::None) {
             Intensity::Normal
         } else {
@@ -596,7 +631,7 @@ fn shade_ansi_cell(
         return (Color::White, intensity);
     }
 
-    let is_dim = fade_enabled && fade_t < 0.38;
+    let is_dim = (fade_enabled && fade_t < 0.38) || depth_gain < 0.56;
     let intensity = match bold_mode {
         BoldMode::All => Intensity::Bold,
         BoldMode::None => {
@@ -609,7 +644,7 @@ fn shade_ansi_cell(
         BoldMode::Occasional => {
             if is_dim {
                 Intensity::Dim
-            } else if occasional_bold || (fade_enabled && fade_t >= 0.85) {
+            } else if occasional_bold || (fade_enabled && fade_t >= 0.85 && depth_gain >= 0.78) {
                 Intensity::Bold
             } else {
                 Intensity::Normal
@@ -863,6 +898,7 @@ mod tests {
             charset: Charset::Japanese,
             async_scroll: false,
             fade: true,
+            depth: true,
             truecolor: true,
             terminal_colors: TerminalColors::default(),
             speed: 7,
@@ -1023,6 +1059,7 @@ mod tests {
             true,
             true,
             1.0,
+            1.0,
             BoldMode::Occasional,
             false,
         );
@@ -1033,6 +1070,7 @@ mod tests {
             false,
             true,
             0.9,
+            1.0,
             BoldMode::Occasional,
             false,
         );
@@ -1043,6 +1081,7 @@ mod tests {
             false,
             true,
             0.05,
+            1.0,
             BoldMode::Occasional,
             false,
         );
@@ -1058,6 +1097,7 @@ mod tests {
             false,
             true,
             0.0,
+            1.0,
             BoldMode::Occasional,
             false,
         );
@@ -1077,6 +1117,7 @@ mod tests {
             false,
             true,
             0.0,
+            1.0,
             BoldMode::Occasional,
             false,
         );
@@ -1086,6 +1127,7 @@ mod tests {
             (0, 140, 50),
             true,
             true,
+            1.0,
             1.0,
             BoldMode::Occasional,
             false,
@@ -1099,6 +1141,7 @@ mod tests {
             false,
             false,
             0.9,
+            1.0,
             BoldMode::Occasional,
             false,
         );
@@ -1109,16 +1152,31 @@ mod tests {
             false,
             false,
             0.05,
+            1.0,
             BoldMode::Occasional,
             false,
         );
         assert_eq!(flat_near, flat_tail);
 
         // ANSI fallback dims trailing glyphs and bolds upper glyphs.
-        let (_, ansi_tail) =
-            shade_ansi_cell(Color::Green, false, true, 0.1, BoldMode::Occasional, false);
-        let (_, ansi_near) =
-            shade_ansi_cell(Color::Green, false, true, 0.9, BoldMode::Occasional, false);
+        let (_, ansi_tail) = shade_ansi_cell(
+            Color::Green,
+            false,
+            true,
+            0.1,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let (_, ansi_near) = shade_ansi_cell(
+            Color::Green,
+            false,
+            true,
+            0.9,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
         assert_eq!(ansi_tail, Intensity::Dim);
         assert_eq!(ansi_near, Intensity::Bold);
     }
@@ -1194,6 +1252,109 @@ mod tests {
         let row0 = old.cells()[0].fg.unwrap();
         let row1 = old.cells()[2].fg.unwrap();
         assert!(luma(row1) >= luma(row0));
+    }
+
+    #[test]
+    fn depth_parallax_dims_slow_columns_and_softens_background_heads() {
+        fn luma(c: Color) -> u16 {
+            match c {
+                Color::Rgb { r, g, b } => u16::from(r) + u16::from(g) + u16::from(b),
+                other => panic!("expected Color::Rgb, got {other:?}"),
+            }
+        }
+
+        let (fg_head, fg_head_int) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            true,
+            true,
+            1.0,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let (mid_head, mid_head_int) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            true,
+            true,
+            1.0,
+            0.69,
+            BoldMode::Occasional,
+            false,
+        );
+        let (bg_head, bg_head_int) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            true,
+            true,
+            1.0,
+            0.38,
+            BoldMode::Occasional,
+            false,
+        );
+        assert!(luma(fg_head) > luma(mid_head));
+        assert!(luma(mid_head) > luma(bg_head));
+        assert_eq!(fg_head_int, Intensity::Bold);
+        assert_eq!(mid_head_int, Intensity::Bold);
+        assert_eq!(bg_head_int, Intensity::Normal);
+
+        // BoldMode::All keeps slow background heads bold instead of inverting below their trail.
+        let (_, all_bold_bg_head_int) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            true,
+            true,
+            1.0,
+            0.38,
+            BoldMode::All,
+            false,
+        );
+        assert_eq!(all_bold_bg_head_int, Intensity::Bold);
+        let (ansi_all_bold_head, ansi_all_bold_int) =
+            shade_ansi_cell(Color::Green, true, true, 1.0, 0.38, BoldMode::All, false);
+        assert_eq!(ansi_all_bold_head, Color::White);
+        assert_eq!(ansi_all_bold_int, Intensity::Bold);
+
+        let (fg_body, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            false,
+            0.7,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let (bg_body, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            false,
+            0.7,
+            0.38,
+            BoldMode::Occasional,
+            false,
+        );
+        assert!(luma(fg_body) > luma(bg_body));
+
+        let (ansi_bg_head, ansi_bg_head_int) = shade_ansi_cell(
+            Color::Green,
+            true,
+            true,
+            1.0,
+            0.38,
+            BoldMode::Occasional,
+            false,
+        );
+        assert_eq!(ansi_bg_head, Color::Green);
+        assert_eq!(ansi_bg_head_int, Intensity::Normal);
     }
 
     #[test]
