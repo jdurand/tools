@@ -1,0 +1,210 @@
+# Run formatting, lint, unit/integration, and script tests for modified tools.
+#
+# - Draft PRs are skipped until marked Ready for review (`ready_for_review`).
+# - Ready-for-review PRs (including stacked PRs targeting feature branches) run
+#   on open, ready_for_review, reopen, and every subsequent push (`synchronize`).
+# - Path filtering via `.github/scripts/ci-targets.sh` ensures only modified
+#   tools (and downstream CLIs when `lib/update` changes) run.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  changes:
+    name: Detect modified targets
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    runs-on: ubuntu-latest
+    outputs:
+      scripts: ${{ steps.filter.outputs.scripts }}
+      lib_update: ${{ steps.filter.outputs.lib_update }}
+      redpill: ${{ steps.filter.outputs.redpill }}
+      mux: ${{ steps.filter.outputs.mux }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            printf 'scripts=true\nlib_update=true\nredpill=true\nmux=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --jq '.[].filename')"
+          else
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+                && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              files="$(git diff --name-only "$BEFORE" "$SHA")"
+            else
+              printf 'scripts=true\nlib_update=true\nredpill=true\nmux=true\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          printf '%s\n' "$files" | bash .github/scripts/ci-targets.sh | tee -a "$GITHUB_OUTPUT"
+
+  scripts:
+    name: Workflow & release scripts
+    needs: changes
+    if: ${{ needs.changes.outputs.scripts == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Ensure PyYAML is available
+        run: python3 -c "import yaml" 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-yaml)
+      - name: Run script and workflow tests
+        run: |
+          set -euo pipefail
+          bash .github/scripts/tests/guard_major_test.sh
+          bash .github/scripts/tests/pr_semver_test.sh
+          bash .github/scripts/tests/ci_targets_test.sh
+          python3 .github/scripts/tests/release_cli_workflow_test.py
+          python3 .github/scripts/tests/retry_release_builds_test.py
+          python3 .github/scripts/tests/ci_workflow_test.py
+
+  lib-update:
+    name: lib/update (${{ matrix.os }})
+    needs: changes
+    if: ${{ needs.changes.outputs.lib_update == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            lib/update/target
+          key: ${{ runner.os }}-lib-update-${{ hashFiles('lib/update/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-lib-update-
+      - name: Check formatting
+        run: cargo fmt --manifest-path lib/update/Cargo.toml --check
+      - name: Run clippy
+        run: cargo clippy --manifest-path lib/update/Cargo.toml --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --manifest-path lib/update/Cargo.toml --locked
+
+  redpill:
+    name: cli/redpill (${{ matrix.os }})
+    needs: changes
+    if: ${{ needs.changes.outputs.redpill == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            cli/redpill/target
+          key: ${{ runner.os }}-redpill-${{ hashFiles('cli/redpill/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-redpill-
+      - name: Check formatting
+        run: cargo fmt --manifest-path cli/redpill/Cargo.toml --check
+      - name: Run clippy
+        run: cargo clippy --manifest-path cli/redpill/Cargo.toml --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --manifest-path cli/redpill/Cargo.toml --locked
+      - name: Run installer test
+        run: sh cli/redpill/tests/install_release_test.sh
+
+  mux:
+    name: cli/mux (${{ matrix.os }})
+    needs: changes
+    if: ${{ needs.changes.outputs.mux == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            cli/mux/target
+          key: ${{ runner.os }}-mux-${{ hashFiles('cli/mux/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mux-
+      - name: Ensure tmux is installed (macOS)
+        if: ${{ runner.os == 'macOS' }}
+        run: command -v tmux >/dev/null 2>&1 || brew install tmux
+      - name: Run clippy
+        run: cargo clippy --manifest-path cli/mux/Cargo.toml --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --manifest-path cli/mux/Cargo.toml --locked
+      - name: Run shell tests
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          sh cli/mux/tests/install_libc_test.sh
+          sh cli/mux/tests/install_release_test.sh
+          sh cli/mux/tests/install_url_test.sh
+          bash cli/mux/tests/release_test.sh
+
+  ci:
+    name: CI
+    needs: [changes, scripts, lib-update, redpill, mux]
+    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all triggered jobs succeeded
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          set -euo pipefail
+          echo "Job results: $RESULTS"
+          if printf '%s\n' "$RESULTS" | grep -Eq '"(failure|cancelled)"'; then
+            echo "One or more CI jobs failed or were cancelled." >&2
+            exit 1
+          fi
