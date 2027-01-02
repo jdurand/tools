@@ -175,6 +175,9 @@ jobs:
           key: ${{ runner.os }}-mux-${{ hashFiles('cli/mux/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-mux-
+      - name: Ensure tmux is installed (macOS)
+        if: ${{ runner.os == 'macOS' }}
+        run: command -v tmux >/dev/null 2>&1 || brew install tmux
       - name: Run clippy
         run: cargo clippy --manifest-path cli/mux/Cargo.toml --all-targets -- -D warnings
       - name: Run tests
