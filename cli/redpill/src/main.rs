@@ -255,7 +255,7 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
                     wait = remaining;
                 }
             }
-            // Cap poll interval so signal and focus checks remain crisp even at -u 10.
+            // Cap poll interval so signal and focus checks remain crisp even at -u 0.
             let poll_dur = wait.min(Duration::from_millis(50));
 
             if event::poll(poll_dur)? {

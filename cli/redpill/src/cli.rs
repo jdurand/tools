@@ -136,12 +136,12 @@ struct RawArgs {
     #[arg(short = 'n', long = "no-bold", action = ArgAction::SetTrue)]
     no_bold: bool,
 
-    /// Asynchronous scroll (per-column speeds)
-    #[arg(short = 'a', long = "async", action = ArgAction::SetTrue)]
-    async_scroll: bool,
+    /// Synchronous scroll (uniform speed across all columns; default is async)
+    #[arg(long = "sync", alias = "no-async", action = ArgAction::SetTrue)]
+    sync_scroll: bool,
 
-    /// Screen update delay 0-10 (0 fastest, 10 slowest, default 4)
-    #[arg(short = 'u', long = "speed", value_name = "0-10", default_value_t = 4)]
+    /// Scroll speed 0-10 (0 slowest, 10 fastest, default 7)
+    #[arg(short = 'u', long = "speed", value_name = "0-10", default_value_t = 7)]
     speed: u8,
 
     /// Old-style scrolling
@@ -278,8 +278,8 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    -b, --bold            Occasional bold characters (default)\n  \
                    -B, --all-bold        All bold characters\n  \
                    -n, --no-bold         Disable bold characters\n  \
-                   -a, --async           Asynchronous scroll\n  \
-                   -u, --speed <0-10>    Screen update delay (default: 4)\n  \
+                   --sync, --no-async    Synchronous scroll (uniform speed across all columns)\n  \
+                   -u, --speed <0-10>    Scroll speed: 0 slowest, 10 fastest (default: 7)\n  \
                    -o, --old-style       Old-style scrolling\n  \
                    -k, --changes         Lively glyph mutation while scrolling (default: subtle shimmer)\n  \
                    --static, --no-changes\n                        \
@@ -511,10 +511,7 @@ pub fn parse_cli_with_default_color(
     }
 
     if raw.speed > 10 {
-        return Err(format!(
-            "invalid update speed '{}' (expected 0-10)",
-            raw.speed
-        ));
+        return Err(format!("invalid speed '{}' (expected 0-10)", raw.speed));
     }
 
     let duration = match raw.duration.as_deref() {
@@ -569,7 +566,7 @@ pub fn parse_cli_with_default_color(
         rainbow: raw.rainbow,
         bold,
         charset,
-        async_scroll: raw.async_scroll,
+        async_scroll: !raw.sync_scroll,
         speed: raw.speed,
         old_style: raw.old_style,
         shimmer,
@@ -614,7 +611,8 @@ mod tests {
         assert_eq!(cfg.color, MatrixColor::Green);
         assert_eq!(cfg.bold, BoldMode::Occasional);
         assert_eq!(cfg.charset, CharsetPreference::Auto);
-        assert_eq!(cfg.speed, 4);
+        assert!(cfg.async_scroll);
+        assert_eq!(cfg.speed, 7);
         assert_eq!(cfg.shimmer, ShimmerMode::Subtle);
         assert!(cfg.screensaver);
         assert!(!cfg.lock);
@@ -634,7 +632,6 @@ mod tests {
                 "-4",
                 "--lock",
                 "--ascii",
-                "-a",
                 "-u",
                 "2",
                 "-o",
@@ -720,6 +717,25 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(cfg.shimmer, ShimmerMode::Off);
+    }
+
+    #[test]
+    fn sync_flags_disable_async_and_removed_async_flag_is_rejected() {
+        for flag in ["--sync", "--no-async"] {
+            let CliAction::Run(cfg) =
+                parse_cli_with_default_color(&args(&["redpill", flag]), MatrixColor::Cyan).unwrap()
+            else {
+                panic!("expected Run for {flag}");
+            };
+            assert!(!cfg.async_scroll, "expected sync mode for {flag}");
+        }
+
+        for flag in ["-a", "--async"] {
+            assert!(
+                parse_cli_with_default_color(&args(&["redpill", flag]), MatrixColor::Cyan).is_err(),
+                "expected {flag} to be rejected"
+            );
+        }
     }
 
     #[test]

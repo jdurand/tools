@@ -87,7 +87,7 @@ struct Column {
     spawning_remaining: usize,
     /// Blank ticks to wait while row 0 is empty before starting the next stream.
     spaces: i32,
-    /// Per-column update period (1..=3 in `-a` async mode, 1 in sync mode).
+    /// Per-column update period (1..=3 in async mode, 1 in sync mode).
     speed: u8,
     /// Tick counter for async mode.
     tick: u8,
@@ -214,12 +214,10 @@ impl MatrixField {
     }
 
     pub fn frame_interval(&self) -> Duration {
-        // Frame delay scaled by speed level 0-10 (10ms per step, floored at 15ms for 0).
-        let ms = if self.opts.speed == 0 {
-            15
-        } else {
-            u64::from(self.opts.speed) * 10
-        };
+        // Speed 0-10 where 0 is slowest (110ms) and 10 is fastest (10ms).
+        // Default speed 7 maps to 40ms/frame.
+        let clamped = self.opts.speed.min(10);
+        let ms = u64::from(11 - clamped) * 10;
         Duration::from_millis(ms)
     }
 
@@ -628,7 +626,7 @@ mod tests {
             bold: BoldMode::Occasional,
             charset: Charset::Japanese,
             async_scroll: false,
-            speed: 4,
+            speed: 7,
             old_style: false,
             shimmer: ShimmerMode::Subtle,
             message: None,
@@ -749,5 +747,45 @@ mod tests {
             field.step();
         }
         assert_eq!(field.cells().len(), 60 * 25);
+    }
+
+    #[test]
+    fn async_scroll_assigns_varying_column_speeds_and_toggles_cleanly() {
+        let mut opts = test_opts();
+        opts.async_scroll = true;
+        let mut field = MatrixField::with_seed(60, 20, opts, 17);
+        let speeds: Vec<u8> = field.streams.iter().map(|c| c.speed).collect();
+        assert!(speeds.iter().all(|&s| (1..=3).contains(&s)));
+        assert!(
+            speeds.contains(&1) && speeds.contains(&2) && speeds.contains(&3),
+            "expected columns across speeds 1..=3, got {speeds:?}"
+        );
+
+        field.toggle_async();
+        assert!(!field.opts.async_scroll);
+        assert!(field.streams.iter().all(|c| c.speed == 1));
+    }
+
+    #[test]
+    fn frame_interval_decreases_monotonically_with_speed() {
+        let mut field = MatrixField::with_seed(20, 10, test_opts(), 1);
+        field.opts.speed = 0;
+        assert_eq!(field.frame_interval(), Duration::from_millis(110));
+        field.opts.speed = 7;
+        assert_eq!(field.frame_interval(), Duration::from_millis(40));
+        field.opts.speed = 10;
+        assert_eq!(field.frame_interval(), Duration::from_millis(10));
+
+        for s in 0..10 {
+            field.opts.speed = s;
+            let slower = field.frame_interval();
+            field.opts.speed = s + 1;
+            let faster = field.frame_interval();
+            assert!(
+                faster < slower,
+                "expected speed {} ({faster:?}) to be faster than speed {s} ({slower:?})",
+                s + 1
+            );
+        }
     }
 }
