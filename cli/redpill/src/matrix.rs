@@ -13,14 +13,17 @@ use std::io::{self, Write};
 use std::time::Duration;
 use unicode_width::UnicodeWidthChar;
 
-/// Half-width katakana (U+FF66..=U+FF9D) plus digits 0-9, matching classic
-/// Matrix rain and the original matrix-nap katakana set.
+/// Half-width katakana (U+FF66..=U+FF9D) plus digits 0-9.
 const JAPANESE_GLYPHS: &[char] = &[
     'ｦ', 'ｧ', 'ｨ', 'ｩ', 'ｪ', 'ｫ', 'ｬ', 'ｭ', 'ｮ', 'ｯ', 'ｰ', 'ｱ', 'ｲ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｸ',
     'ｹ', 'ｺ', 'ｻ', 'ｼ', 'ｽ', 'ｾ', 'ｿ', 'ﾀ', 'ﾁ', 'ﾂ', 'ﾃ', 'ﾄ', 'ﾅ', 'ﾆ', 'ﾇ', 'ﾈ', 'ﾉ', 'ﾊ', 'ﾋ',
     'ﾌ', 'ﾍ', 'ﾎ', 'ﾏ', 'ﾐ', 'ﾑ', 'ﾒ', 'ﾓ', 'ﾔ', 'ﾕ', 'ﾖ', 'ﾗ', 'ﾘ', 'ﾙ', 'ﾚ', 'ﾛ', 'ﾜ', 'ﾝ', '0',
     '1', '2', '3', '4', '5', '6', '7', '8', '9',
 ];
+
+/// Sparse 1-cell structural symbols mixed lightly (~6%) into Japanese rain
+/// to match the texture of the original Matrix glyph set without creating gaps.
+const JAPANESE_SYMBOLS: &[char] = &[':', '=', '*', '+', '-', '<', '>', '¦'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charset {
@@ -47,7 +50,13 @@ impl Charset {
 
     pub fn random_char(self, rng: &mut fastrand::Rng) -> char {
         match self {
-            Self::Japanese => JAPANESE_GLYPHS[rng.usize(..JAPANESE_GLYPHS.len())],
+            Self::Japanese => {
+                if rng.u8(0..16) == 0 {
+                    JAPANESE_SYMBOLS[rng.usize(..JAPANESE_SYMBOLS.len())]
+                } else {
+                    JAPANESE_GLYPHS[rng.usize(..JAPANESE_GLYPHS.len())]
+                }
+            }
             Self::Ascii => rng.u8(33..=126) as char,
             Self::Lambda => 'λ',
         }
@@ -141,9 +150,14 @@ impl Column {
         rng: &mut fastrand::Rng,
         async_scroll: bool,
         fractional_speed: bool,
+        dense: bool,
     ) -> Self {
-        let max_space = (rows as i32).max(2);
+        // Keep initial stagger within `0..rows` even in dense mode so slow
+        // columns start populating within 1-2s; wider `rows * 2` gaps apply
+        // between subsequent streams in `random_gap`.
+        let max_space = max_gap_for(rows, false);
         let initial_space = rng.i32(0..max_space);
+        let _ = dense;
         let length = random_stream_length(rows, rng);
         let velocity = pick_velocity(async_scroll, fractional_speed, rng);
         let accum = if async_scroll && fractional_speed {
@@ -204,9 +218,13 @@ fn random_stream_length(rows: usize, rng: &mut fastrand::Rng) -> usize {
     rng.usize(min_len..=max_len)
 }
 
-fn random_gap(rows: usize, rng: &mut fastrand::Rng) -> i32 {
-    let max_gap = (rows as i32).max(2);
-    rng.i32(1..=max_gap)
+fn max_gap_for(rows: usize, dense: bool) -> i32 {
+    let base = i32::try_from(rows).unwrap_or(i32::MAX);
+    if dense { base.saturating_mul(2) } else { base }.max(2)
+}
+
+fn random_gap(rows: usize, dense: bool, rng: &mut fastrand::Rng) -> i32 {
+    rng.i32(1..=max_gap_for(rows, dense))
 }
 
 fn random_rainbow_color(rng: &mut fastrand::Rng) -> MatrixColor {
@@ -252,6 +270,7 @@ pub struct MatrixOptions {
     pub fade: bool,
     pub depth: bool,
     pub flash: bool,
+    pub dense: bool,
     pub truecolor: bool,
     pub terminal_colors: TerminalColors,
     pub speed: u8,
@@ -263,7 +282,7 @@ pub struct MatrixOptions {
 pub struct MatrixField {
     cols: usize,
     rows: usize,
-    /// Active rain streams placed on even columns (0, 2, 4, ...) for clean spacing.
+    /// Active rain streams (every column in dense mode, or even columns 0, 2, 4, ... when spaced).
     streams: Vec<Column>,
     /// Previous rendered frame (`rows * cols`) for minimal terminal diffing.
     prev: Vec<Cell>,
@@ -283,9 +302,18 @@ impl MatrixField {
         let mut rng = fastrand::Rng::with_seed(seed);
         let cols = cols as usize;
         let rows = rows as usize;
-        let stream_count = cols.div_ceil(2);
+        let stride = if opts.dense { 1 } else { 2 };
+        let stream_count = cols.div_ceil(stride);
         let streams = (0..stream_count)
-            .map(|_| Column::new(rows, &mut rng, opts.async_scroll, opts.fractional_speed))
+            .map(|_| {
+                Column::new(
+                    rows,
+                    &mut rng,
+                    opts.async_scroll,
+                    opts.fractional_speed,
+                    opts.dense,
+                )
+            })
             .collect();
         let size = cols.saturating_mul(rows);
         Self {
@@ -321,7 +349,8 @@ impl MatrixField {
         let rows = rows as usize;
         self.cols = cols;
         self.rows = rows;
-        let stream_count = cols.div_ceil(2);
+        let stride = if self.opts.dense { 1 } else { 2 };
+        let stream_count = cols.div_ceil(stride);
         for col in &mut self.streams {
             col.resize(rows, &mut self.rng);
         }
@@ -331,6 +360,7 @@ impl MatrixField {
                 &mut self.rng,
                 self.opts.async_scroll,
                 self.opts.fractional_speed,
+                self.opts.dense,
             ));
         }
         self.streams.truncate(stream_count);
@@ -338,6 +368,50 @@ impl MatrixField {
         self.prev = vec![Cell::BLANK; size];
         self.curr = vec![Cell::BLANK; size];
         // Recompose immediately so paused frames and banners remain visible after resize.
+        self.compose_frame();
+    }
+
+    pub fn toggle_dense(&mut self) {
+        self.opts.dense = !self.opts.dense;
+        let stride = if self.opts.dense { 1 } else { 2 };
+        let stream_count = self.cols.div_ceil(stride);
+        if self.opts.dense {
+            // Spaced -> Dense: keep existing streams at even columns (0, 2, 4, ...)
+            // and interleave fresh columns at odd positions (1, 3, 5, ...).
+            let mut interleaved = Vec::with_capacity(stream_count);
+            for col in self.streams.drain(..) {
+                if interleaved.len() < stream_count {
+                    interleaved.push(col);
+                }
+                if interleaved.len() < stream_count {
+                    interleaved.push(Column::new(
+                        self.rows,
+                        &mut self.rng,
+                        self.opts.async_scroll,
+                        self.opts.fractional_speed,
+                        true,
+                    ));
+                }
+            }
+            while interleaved.len() < stream_count {
+                interleaved.push(Column::new(
+                    self.rows,
+                    &mut self.rng,
+                    self.opts.async_scroll,
+                    self.opts.fractional_speed,
+                    true,
+                ));
+            }
+            self.streams = interleaved;
+        } else {
+            // Dense -> Spaced: retain even-column streams at their exact screen positions.
+            self.streams = self
+                .streams
+                .drain(..)
+                .step_by(2)
+                .take(stream_count)
+                .collect();
+        }
         self.compose_frame();
     }
 
@@ -369,6 +443,7 @@ impl MatrixField {
         let async_scroll = self.opts.async_scroll;
         let shimmer = self.opts.shimmer;
         let flash = self.opts.flash;
+        let dense = self.opts.dense;
 
         for col in &mut self.streams {
             // Decay phosphor flash timers on every global frame tick so flashes stay
@@ -386,9 +461,9 @@ impl MatrixField {
             }
 
             if old_style {
-                step_old_style(col, rows, charset, shimmer, flash, &mut self.rng);
+                step_old_style(col, rows, charset, shimmer, flash, dense, &mut self.rng);
             } else {
-                step_modern(col, rows, charset, shimmer, flash, &mut self.rng);
+                step_modern(col, rows, charset, shimmer, flash, dense, &mut self.rng);
             }
         }
 
@@ -412,9 +487,10 @@ impl MatrixField {
         let term_colors = self.opts.terminal_colors;
         let bg_rgb = term_colors.bg_rgb();
         let light_bg = term_colors.is_light_bg();
+        let stride = if self.opts.dense { 1 } else { 2 };
 
         for (stream_idx, col) in self.streams.iter().enumerate() {
-            let x = stream_idx * 2;
+            let x = stream_idx * stride;
             if x >= self.cols {
                 break;
             }
@@ -810,6 +886,7 @@ fn step_modern(
     charset: Charset,
     shimmer: ShimmerMode,
     flash: bool,
+    dense: bool,
     rng: &mut fastrand::Rng,
 ) {
     // 1. Collect contiguous active runs (top..=bottom) from top to bottom.
@@ -875,7 +952,7 @@ fn step_modern(
         if top == 0 && col.spawning_remaining > 0 {
             col.spawning_remaining -= 1;
             if col.spawning_remaining == 0 {
-                col.spaces = random_gap(rows, rng);
+                col.spaces = random_gap(rows, dense, rng);
             }
         } else {
             col.glyphs[top] = None;
@@ -903,7 +980,7 @@ fn step_modern(
             col.rainbow_colors[0] = random_rainbow_color(rng);
             col.spawning_remaining = col.length.saturating_sub(1);
             if col.spawning_remaining == 0 {
-                col.spaces = random_gap(rows, rng);
+                col.spaces = random_gap(rows, dense, rng);
             }
         }
     }
@@ -915,6 +992,7 @@ fn step_old_style(
     charset: Charset,
     shimmer: ShimmerMode,
     flash: bool,
+    dense: bool,
     rng: &mut fastrand::Rng,
 ) {
     if rows == 0 {
@@ -937,7 +1015,7 @@ fn step_old_style(
             col.length = len;
             col.old_remaining = len as i32;
         } else {
-            col.old_remaining = random_gap(rows, rng);
+            col.old_remaining = random_gap(rows, dense, rng);
         }
     }
 
@@ -1012,6 +1090,7 @@ mod tests {
             fade: true,
             depth: true,
             flash: true,
+            dense: true,
             truecolor: true,
             terminal_colors: TerminalColors::default(),
             speed: 7,
@@ -1031,8 +1110,8 @@ mod tests {
         assert!(!active.is_empty(), "expected active rain cells");
         for cell in &active {
             assert!(
-                JAPANESE_GLYPHS.contains(&cell.ch),
-                "unexpected non-katakana glyph: {:?}",
+                JAPANESE_GLYPHS.contains(&cell.ch) || JAPANESE_SYMBOLS.contains(&cell.ch),
+                "unexpected glyph outside Japanese Matrix set: {:?}",
                 cell.ch
             );
         }
@@ -1186,7 +1265,7 @@ mod tests {
             .all(|c| DISCRETE_VELOCITIES.contains(&c.velocity)));
 
         // Discrete depth_gain preserves exact 3-tier values; fractional interpolates smoothly.
-        let mut col = Column::new(10, &mut fastrand::Rng::with_seed(1), true, false);
+        let mut col = Column::new(10, &mut fastrand::Rng::with_seed(1), true, false, true);
         col.velocity = 600;
         assert!((col.depth_gain(false) - 1.0).abs() < 1e-6);
         col.velocity = 300;
@@ -1691,6 +1770,81 @@ mod tests {
                 .iter()
                 .all(|c| c.flashes.iter().all(|&f| f == 0)));
         }
+    }
+
+    #[test]
+    fn japanese_glyphs_are_single_width_and_dense_populates_odd_columns() {
+        assert!(
+            JAPANESE_GLYPHS
+                .iter()
+                .chain(JAPANESE_SYMBOLS.iter())
+                .all(|ch| ch.width() == Some(1)),
+            "all Matrix rain glyphs must be single-cell width for dense columns"
+        );
+        assert!(JAPANESE_GLYPHS.contains(&'ｦ'));
+        assert!(JAPANESE_SYMBOLS.contains(&':'));
+
+        let mut field = MatrixField::with_seed(21, 12, test_opts(), 77);
+        assert_eq!(field.streams.len(), 21);
+        for _ in 0..30 {
+            field.step();
+        }
+        let mut initial_buf = Vec::new();
+        field.render_diff(&mut initial_buf).unwrap();
+
+        let has_odd_col = (0..12).any(|y| {
+            (1..21)
+                .step_by(2)
+                .any(|x| field.cells()[y * 21 + x].fg.is_some())
+        });
+        assert!(has_odd_col, "dense mode should populate odd columns");
+
+        // Snapshot even-column glyphs before toggling to spaced mode while paused.
+        let snapshot_even = |f: &MatrixField| -> Vec<Vec<char>> {
+            (0..12)
+                .map(|y| {
+                    (0..21)
+                        .step_by(2)
+                        .map(|x| f.cells()[y * 21 + x].ch)
+                        .collect()
+                })
+                .collect()
+        };
+        let even_before = snapshot_even(&field);
+
+        field.paused = true;
+        field.toggle_dense();
+        assert!(!field.opts.dense);
+        assert_eq!(field.streams.len(), 11);
+        let spaced_has_odd = (0..12).any(|y| {
+            (1..21)
+                .step_by(2)
+                .any(|x| field.cells()[y * 21 + x].fg.is_some())
+        });
+        assert!(
+            !spaced_has_odd,
+            "spaced mode should keep odd columns blank as gutters"
+        );
+        assert_eq!(
+            snapshot_even(&field),
+            even_before,
+            "even-column streams should stay at their exact x coordinates when switching to spaced"
+        );
+
+        // render_diff emits updates to clear vacated odd columns even while paused.
+        let mut clear_buf = Vec::new();
+        field.render_diff(&mut clear_buf).unwrap();
+        assert!(!clear_buf.is_empty());
+
+        // Toggling back to dense preserves even-column streams across the full width.
+        field.toggle_dense();
+        assert!(field.opts.dense);
+        assert_eq!(field.streams.len(), 21);
+        assert_eq!(
+            snapshot_even(&field),
+            even_before,
+            "even-column streams should stay at their exact x coordinates when switching back to dense"
+        );
     }
 
     #[test]
