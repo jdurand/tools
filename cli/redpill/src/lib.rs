@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod doctor;
 pub mod exec;
 pub mod font_size;
 pub mod inhibitor;

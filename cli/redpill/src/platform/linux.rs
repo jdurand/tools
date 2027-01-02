@@ -43,6 +43,10 @@ impl SleepInhibitor for SystemdInhibitor {
         "linux-systemd-inhibit"
     }
 
+    fn is_available(&self) -> bool {
+        Self::resolve_binary().is_some()
+    }
+
     fn start(&mut self, _mode: InhibitMode, duration: Option<Duration>, reason: &str) -> bool {
         let Some(bin) = Self::resolve_binary() else {
             return false;

@@ -105,6 +105,10 @@ impl SleepInhibitor for HyprlandInhibitor {
         "hyprland-noidle"
     }
 
+    fn is_available(&self) -> bool {
+        command_exists("hyprctl")
+    }
+
     fn start(&mut self, _mode: InhibitMode, _duration: Option<Duration>, _reason: &str) -> bool {
         if !command_exists("hyprctl") {
             return false;

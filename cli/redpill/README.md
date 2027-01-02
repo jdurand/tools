@@ -44,6 +44,8 @@ redpill -d -- cargo test       # Keep both system and display awake while runnin
 redpill --lock brew upgrade    # Stay awake during command, then lock screen when it finishes
 redpill --blank 30m            # Turn off displays while keeping the system awake (same as `powernap 30m`)
 redpill powernap               # Turn off displays until wake or Ctrl+C
+redpill doctor                 # Check OS, terminal, lock, font, and self-update compatibility
+redpill doctor --json          # Machine-readable compatibility report
 ```
 
 ### Compatibility aliases
