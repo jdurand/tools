@@ -11,6 +11,10 @@
       "changelog-path": "CHANGELOG.md",
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": false,
+      "exclude-paths": [
+        "cli/mux/scripts",
+        "cli/mux/tests"
+      ],
       "draft": true,
       "force-tag-creation": true,
       "pull-request-title-pattern": "chore(main): release mux ${version}",
@@ -36,6 +40,9 @@
       "changelog-path": "CHANGELOG.md",
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": false,
+      "exclude-paths": [
+        "cli/redpill/tests"
+      ],
       "draft": true,
       "force-tag-creation": true,
       "pull-request-title-pattern": "chore(main): release redpill ${version}",
