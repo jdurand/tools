@@ -3,7 +3,7 @@
 //! glyph mutation (`-k`), classic scrolling (`-o`), and centered banner (`-M`).
 
 use crate::cli::{BoldMode, CharsetPreference, ShimmerMode};
-use crate::theme::{has_japanese_font_support, MatrixColor};
+use crate::theme::{has_japanese_font_support, MatrixColor, TerminalColors};
 use crossterm::{
     cursor, queue,
     style::{Attribute, Color, Print, SetAttribute, SetForegroundColor},
@@ -55,10 +55,18 @@ impl Charset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Intensity {
+    #[default]
+    Normal,
+    Bold,
+    Dim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cell {
     pub ch: char,
     pub fg: Option<Color>,
-    pub bold: bool,
+    pub intensity: Intensity,
     /// Trailing half of a double-width character (must not be overwritten by `render_diff`).
     pub continuation: bool,
 }
@@ -67,14 +75,14 @@ impl Cell {
     const BLANK: Self = Self {
         ch: ' ',
         fg: None,
-        bold: false,
+        intensity: Intensity::Normal,
         continuation: false,
     };
 
     const CONTINUATION: Self = Self {
         ch: ' ',
         fg: None,
-        bold: false,
+        intensity: Intensity::Normal,
         continuation: true,
     };
 }
@@ -85,6 +93,9 @@ struct Column {
     length: usize,
     /// Remaining glyphs to feed into the stream entering at row 0 before detaching.
     spawning_remaining: usize,
+    /// Original length of the stream currently exiting the bottom row (if any),
+    /// preserved independently of `length` when a new stream spawns above it.
+    exiting_length: usize,
     /// Blank ticks to wait while row 0 is empty before starting the next stream.
     spaces: i32,
     /// Per-column update period (1..=3 in async mode, 1 in sync mode).
@@ -98,7 +109,7 @@ struct Column {
     /// Per-row bold highlight bit (used in `BoldMode::Occasional`).
     bolds: Vec<bool>,
     /// Per-row color for rainbow mode (`-r`).
-    rainbow_colors: Vec<Color>,
+    rainbow_colors: Vec<MatrixColor>,
     /// Old-style (`-o`) emitter state.
     old_emitting: bool,
     old_remaining: i32,
@@ -113,13 +124,14 @@ impl Column {
         Self {
             length,
             spawning_remaining: 0,
+            exiting_length: 0,
             spaces: initial_space,
             speed,
             tick: 0,
             glyphs: vec![None; rows],
             heads: vec![false; rows],
             bolds: vec![false; rows],
-            rainbow_colors: vec![Color::Green; rows],
+            rainbow_colors: vec![MatrixColor::Green; rows],
             old_emitting: false,
             old_remaining: initial_space,
         }
@@ -129,11 +141,12 @@ impl Column {
         self.glyphs.resize(rows, None);
         self.heads.resize(rows, false);
         self.bolds.resize(rows, false);
-        self.rainbow_colors.resize(rows, Color::Green);
+        self.rainbow_colors.resize(rows, MatrixColor::Green);
         if self.length > rows {
             self.length = random_stream_length(rows, rng);
         }
         self.spawning_remaining = self.spawning_remaining.min(self.length);
+        self.exiting_length = 0;
     }
 }
 
@@ -148,9 +161,37 @@ fn random_gap(rows: usize, rng: &mut fastrand::Rng) -> i32 {
     rng.i32(1..=max_gap)
 }
 
-fn random_rainbow_color(rng: &mut fastrand::Rng) -> Color {
+fn random_rainbow_color(rng: &mut fastrand::Rng) -> MatrixColor {
     let palette = MatrixColor::RAINBOW;
-    palette[rng.usize(..palette.len())].to_crossterm()
+    palette[rng.usize(..palette.len())]
+}
+
+/// Blend `fg` toward the terminal's background `bg` by `gain` (`0.0` = bg, `1.0` = fg),
+/// with optional `head_mix` tinting toward bright white (dark bg) or deep black (light bg).
+fn blend_rgb(
+    bg: (u8, u8, u8),
+    fg: (u8, u8, u8),
+    gain: f32,
+    head_mix: f32,
+    light_bg: bool,
+) -> Color {
+    let g = gain.clamp(0.0, 1.0);
+    let h = head_mix.clamp(0.0, 1.0);
+    // Deepen bright neon foregrounds slightly on light backgrounds so mid-trails
+    // stay crisp and legible instead of washing out against white.
+    let fg_scale = if light_bg { 0.68 } else { 1.0 };
+    let highlight = if light_bg { 0.0 } else { 255.0 };
+    let mix = |bg_c: u8, fg_c: u8| -> u8 {
+        let base = f32::from(fg_c) * fg_scale;
+        let tinted = base * (1.0 - h) + highlight * h;
+        let out = f32::from(bg_c) * (1.0 - g) + tinted * g;
+        out.round().clamp(0.0, 255.0) as u8
+    };
+    Color::Rgb {
+        r: mix(bg.0, fg.0),
+        g: mix(bg.1, fg.1),
+        b: mix(bg.2, fg.2),
+    }
 }
 
 pub struct MatrixOptions {
@@ -159,6 +200,9 @@ pub struct MatrixOptions {
     pub bold: BoldMode,
     pub charset: Charset,
     pub async_scroll: bool,
+    pub fade: bool,
+    pub truecolor: bool,
+    pub terminal_colors: TerminalColors,
     pub speed: u8,
     pub old_style: bool,
     pub shimmer: ShimmerMode,
@@ -285,60 +329,130 @@ impl MatrixField {
         self.compose_frame();
     }
 
+    /// Recompose the current frame without advancing the simulation (used when
+    /// live visual options change while paused).
+    pub fn recompose(&mut self) {
+        self.compose_frame();
+    }
+
     fn compose_frame(&mut self) {
         self.curr.fill(Cell::BLANK);
-        let body_color = self.opts.color.to_crossterm();
         let rainbow = self.opts.rainbow;
         let bold_mode = self.opts.bold;
+        let fade_enabled = self.opts.fade;
+        let truecolor = self.opts.truecolor;
+        let term_colors = self.opts.terminal_colors;
+        let bg_rgb = term_colors.bg_rgb();
+        let light_bg = term_colors.is_light_bg();
 
         for (stream_idx, col) in self.streams.iter().enumerate() {
             let x = stream_idx * 2;
             if x >= self.cols {
                 break;
             }
-            for y in 0..self.rows {
-                let Some(ch) = col.glyphs[y] else {
-                    continue;
-                };
-                let (fg, bold) = if col.heads[y] {
-                    let head_bold = !matches!(bold_mode, BoldMode::None);
-                    (Some(Color::White), head_bold)
-                } else {
-                    let fg = if rainbow {
-                        col.rainbow_colors[y]
-                    } else {
-                        body_color
-                    };
-                    let bold = match bold_mode {
-                        BoldMode::All => true,
-                        BoldMode::None => false,
-                        BoldMode::Occasional => col.bolds[y],
-                    };
-                    (Some(fg), bold)
-                };
 
-                self.curr[y * self.cols + x] = Cell {
-                    ch,
-                    fg,
-                    bold,
-                    continuation: false,
-                };
+            // Walk contiguous runs so each glyph knows its normalized position along its trail.
+            let mut y = 0;
+            while y < self.rows {
+                if col.glyphs[y].is_none() {
+                    y += 1;
+                    continue;
+                }
+                let top = y;
+                while y + 1 < self.rows && col.glyphs[y + 1].is_some() {
+                    y += 1;
+                }
+                let bottom = y;
+                let run_len = bottom - top + 1;
+                let spawning = top == 0 && col.spawning_remaining > 0;
+                let exiting = bottom + 1 == self.rows && !col.heads[bottom];
+
+                for row in top..=bottom {
+                    let Some(ch) = col.glyphs[row] else {
+                        continue;
+                    };
+
+                    // Normalized position in [0.0, 1.0]: 0.0 at oldest tail tip, 1.0 at newest head.
+                    let fade_t = if !fade_enabled {
+                        1.0
+                    } else if spawning {
+                        let denom = col.length.max(run_len).saturating_sub(1).max(1) as f32;
+                        let dist_from_head = (bottom - row) as f32;
+                        (1.0 - dist_from_head / denom).clamp(0.0, 1.0)
+                    } else if exiting {
+                        let target_len = col.exiting_length.max(run_len);
+                        let denom = target_len.saturating_sub(1).max(1) as f32;
+                        ((row - top) as f32 / denom).clamp(0.0, 1.0)
+                    } else if run_len <= 1 {
+                        1.0
+                    } else {
+                        (row - top) as f32 / (run_len - 1) as f32
+                    };
+
+                    let cell_color = if rainbow {
+                        col.rainbow_colors[row]
+                    } else {
+                        self.opts.color
+                    };
+
+                    let (fg, intensity) = match (truecolor, term_colors.fg_rgb(cell_color)) {
+                        (true, Some(rgb)) => shade_truecolor_cell(
+                            bg_rgb,
+                            light_bg,
+                            rgb,
+                            col.heads[row],
+                            fade_enabled,
+                            fade_t,
+                            bold_mode,
+                            col.bolds[row],
+                        ),
+                        _ => shade_ansi_cell(
+                            cell_color.to_crossterm(),
+                            col.heads[row],
+                            fade_enabled,
+                            fade_t,
+                            bold_mode,
+                            col.bolds[row],
+                        ),
+                    };
+
+                    self.curr[row * self.cols + x] = Cell {
+                        ch,
+                        fg: Some(fg),
+                        intensity,
+                        continuation: false,
+                    };
+                }
+
+                y += 1;
             }
         }
 
         // Optional `-M <message>` centered banner overlay.
         if let Some(msg) = self.opts.message.as_deref() {
-            overlay_message(
-                &mut self.curr,
-                self.cols,
-                self.rows,
-                msg,
-                if self.opts.rainbow {
-                    Color::White
+            let banner_fg = if self.opts.rainbow {
+                if self.opts.truecolor {
+                    if light_bg {
+                        Color::Rgb { r: 0, g: 0, b: 0 }
+                    } else {
+                        Color::Rgb {
+                            r: 255,
+                            g: 255,
+                            b: 255,
+                        }
+                    }
                 } else {
-                    body_color
-                },
-            );
+                    Color::White
+                }
+            } else if self.opts.truecolor {
+                term_colors
+                    .fg_rgb(self.opts.color)
+                    .map(|(r, g, b)| Color::Rgb { r, g, b })
+                    .unwrap_or_else(|| self.opts.color.to_crossterm())
+            } else {
+                self.opts.color.to_crossterm()
+            };
+            overlay_message(&mut self.curr, self.cols, self.rows, msg, banner_fg);
         }
     }
 
@@ -358,7 +472,7 @@ impl MatrixField {
     /// terminal's default background untouched (transparent background).
     pub fn render_diff<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
         let mut last_fg: Option<Color> = None;
-        let mut last_bold = false;
+        let mut last_intensity = Intensity::Normal;
         let mut need_reset = false;
         let mut any_written = false;
 
@@ -379,21 +493,24 @@ impl MatrixField {
                 queue!(out, cursor::MoveTo(x as u16, y as u16))?;
 
                 if cell.fg.is_none() {
-                    if last_fg.is_some() || last_bold || need_reset {
+                    if last_fg.is_some() || last_intensity != Intensity::Normal || need_reset {
                         queue!(out, SetAttribute(Attribute::Reset))?;
                         last_fg = None;
-                        last_bold = false;
+                        last_intensity = Intensity::Normal;
                         need_reset = false;
                     }
                     queue!(out, Print(' '))?;
                 } else {
-                    if cell.bold != last_bold {
-                        if cell.bold {
-                            queue!(out, SetAttribute(Attribute::Bold))?;
-                        } else {
+                    if cell.intensity != last_intensity {
+                        if last_intensity != Intensity::Normal {
                             queue!(out, SetAttribute(Attribute::NormalIntensity))?;
                         }
-                        last_bold = cell.bold;
+                        match cell.intensity {
+                            Intensity::Bold => queue!(out, SetAttribute(Attribute::Bold))?,
+                            Intensity::Dim => queue!(out, SetAttribute(Attribute::Dim))?,
+                            Intensity::Normal => {}
+                        }
+                        last_intensity = cell.intensity;
                     }
                     if cell.fg != last_fg {
                         if let Some(fg) = cell.fg {
@@ -415,6 +532,91 @@ impl MatrixField {
         }
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shade_truecolor_cell(
+    bg_rgb: (u8, u8, u8),
+    light_bg: bool,
+    base_rgb: (u8, u8, u8),
+    is_head: bool,
+    fade_enabled: bool,
+    fade_t: f32,
+    bold_mode: BoldMode,
+    occasional_bold: bool,
+) -> (Color, Intensity) {
+    if is_head {
+        let intensity = if matches!(bold_mode, BoldMode::None) {
+            Intensity::Normal
+        } else {
+            Intensity::Bold
+        };
+        let head_mix = if light_bg { 0.72 } else { 0.84 };
+        return (
+            blend_rgb(bg_rgb, base_rgb, 1.0, head_mix, light_bg),
+            intensity,
+        );
+    }
+
+    let trail_gain = if fade_enabled {
+        0.04 + 0.96 * fade_t.powf(1.5)
+    } else {
+        1.0
+    };
+    let fg = blend_rgb(bg_rgb, base_rgb, trail_gain, 0.0, light_bg);
+
+    let intensity = match bold_mode {
+        BoldMode::All => Intensity::Bold,
+        BoldMode::None => Intensity::Normal,
+        BoldMode::Occasional => {
+            if occasional_bold && trail_gain >= 0.55 {
+                Intensity::Bold
+            } else {
+                Intensity::Normal
+            }
+        }
+    };
+    (fg, intensity)
+}
+
+fn shade_ansi_cell(
+    body_color: Color,
+    is_head: bool,
+    fade_enabled: bool,
+    fade_t: f32,
+    bold_mode: BoldMode,
+    occasional_bold: bool,
+) -> (Color, Intensity) {
+    if is_head {
+        let intensity = if matches!(bold_mode, BoldMode::None) {
+            Intensity::Normal
+        } else {
+            Intensity::Bold
+        };
+        return (Color::White, intensity);
+    }
+
+    let is_dim = fade_enabled && fade_t < 0.38;
+    let intensity = match bold_mode {
+        BoldMode::All => Intensity::Bold,
+        BoldMode::None => {
+            if is_dim {
+                Intensity::Dim
+            } else {
+                Intensity::Normal
+            }
+        }
+        BoldMode::Occasional => {
+            if is_dim {
+                Intensity::Dim
+            } else if occasional_bold || (fade_enabled && fade_t >= 0.85) {
+                Intensity::Bold
+            } else {
+                Intensity::Normal
+            }
+        }
+    };
+    (body_color, intensity)
 }
 
 fn overlay_message(curr: &mut [Cell], cols: usize, rows: usize, msg: &str, fg: Color) {
@@ -460,7 +662,7 @@ fn overlay_message(curr: &mut [Cell], cols: usize, rows: usize, msg: &str, fg: C
         curr[cy * cols + cursor_x] = Cell {
             ch,
             fg: Some(fg),
-            bold: true,
+            intensity: Intensity::Bold,
             continuation: false,
         };
         for offset in 1..w {
@@ -501,15 +703,24 @@ fn step_modern(
     // 2. Advance each run bottom-to-top so extending `bottom + 1` never collides
     //    with a lower run's old `top` (which already shifted down).
     for &(top, bottom) in runs.iter().rev() {
+        let was_head = col.heads[bottom];
         col.heads[bottom] = false;
 
-        // Extend stream head by one row downward.
+        // Extend stream head by one row downward, or record its original length
+        // as it begins exiting off the bottom edge.
         if bottom + 1 < rows {
             let next_y = bottom + 1;
             col.glyphs[next_y] = Some(charset.random_char(rng));
             col.heads[next_y] = true;
             col.bolds[next_y] = rng.u8(0..4) == 0;
             col.rainbow_colors[next_y] = random_rainbow_color(rng);
+        } else if was_head {
+            let run_len = bottom - top + 1;
+            col.exiting_length = if top == 0 {
+                run_len + col.spawning_remaining
+            } else {
+                run_len
+            };
         }
 
         // Shimmer: periodically mutate characters inside the falling trail.
@@ -538,6 +749,10 @@ fn step_modern(
             col.heads[top] = false;
             col.bolds[top] = false;
         }
+    }
+
+    if col.glyphs[rows - 1].is_none() {
+        col.exiting_length = 0;
     }
 
     // 3. If row 0 is blank, either count down the gap or spawn a new stream
@@ -569,6 +784,8 @@ fn step_old_style(
     if rows == 0 {
         return;
     }
+    let prev_last_blank = col.glyphs[rows - 1].is_none();
+
     // Shift column downward by one row.
     for y in (1..rows).rev() {
         col.glyphs[y] = col.glyphs[y - 1];
@@ -578,21 +795,40 @@ fn step_old_style(
 
     if col.old_remaining <= 0 {
         col.old_emitting = !col.old_emitting;
-        col.old_remaining = if col.old_emitting {
-            random_stream_length(rows, rng) as i32
+        if col.old_emitting {
+            let len = random_stream_length(rows, rng);
+            col.length = len;
+            col.old_remaining = len as i32;
         } else {
-            random_gap(rows, rng)
-        };
+            col.old_remaining = random_gap(rows, rng);
+        }
     }
 
     col.old_remaining -= 1;
     if col.old_emitting {
+        col.spawning_remaining = col.old_remaining.max(0) as usize;
         col.glyphs[0] = Some(charset.random_char(rng));
         col.bolds[0] = rng.u8(0..4) == 0;
         col.rainbow_colors[0] = random_rainbow_color(rng);
     } else {
+        col.spawning_remaining = 0;
         col.glyphs[0] = None;
         col.bolds[0] = false;
+    }
+
+    if col.glyphs[rows - 1].is_none() {
+        col.exiting_length = 0;
+    } else if prev_last_blank {
+        let mut top = rows - 1;
+        while top > 0 && col.glyphs[top - 1].is_some() {
+            top -= 1;
+        }
+        let run_len = rows - top;
+        col.exiting_length = if top == 0 {
+            run_len + col.spawning_remaining
+        } else {
+            run_len
+        };
     }
 
     // Apply shimmer mutation to occupied cells in old-style mode as well.
@@ -626,6 +862,9 @@ mod tests {
             bold: BoldMode::Occasional,
             charset: Charset::Japanese,
             async_scroll: false,
+            fade: true,
+            truecolor: true,
+            terminal_colors: TerminalColors::default(),
             speed: 7,
             old_style: false,
             shimmer: ShimmerMode::Subtle,
@@ -723,7 +962,9 @@ mod tests {
         }
         let active: Vec<&Cell> = field.cells().iter().filter(|c| c.fg.is_some()).collect();
         assert!(!active.is_empty());
-        assert!(active.iter().all(|c| c.ch == 'λ' && c.bold));
+        assert!(active
+            .iter()
+            .all(|c| c.ch == 'λ' && c.intensity == Intensity::Bold));
     }
 
     #[test]
@@ -764,6 +1005,195 @@ mod tests {
         field.toggle_async();
         assert!(!field.opts.async_scroll);
         assert!(field.streams.iter().all(|c| c.speed == 1));
+    }
+
+    #[test]
+    fn tail_fade_scales_brightness_and_respects_no_fade() {
+        fn luma(c: Color) -> u16 {
+            match c {
+                Color::Rgb { r, g, b } => u16::from(r) + u16::from(g) + u16::from(b),
+                other => panic!("expected Color::Rgb, got {other:?}"),
+            }
+        }
+
+        let (head, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            true,
+            true,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let (near_head, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            true,
+            0.9,
+            BoldMode::Occasional,
+            false,
+        );
+        let (tail, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            true,
+            0.05,
+            BoldMode::Occasional,
+            false,
+        );
+        assert!(luma(head) > luma(near_head));
+        assert!(luma(near_head) > luma(tail));
+
+        // Background-aware fade blends tails toward the terminal's actual background RGB.
+        let bg = (30u8, 30u8, 46u8);
+        let (bg_tail, _) = shade_truecolor_cell(
+            bg,
+            false,
+            (0, 255, 70),
+            false,
+            true,
+            0.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let Color::Rgb { r, g, b } = bg_tail else {
+            panic!("expected Color::Rgb");
+        };
+        assert!((i16::from(r) - i16::from(bg.0)).abs() <= 3);
+        assert!((i16::from(g) - i16::from(bg.1)).abs() <= 12);
+        assert!((i16::from(b) - i16::from(bg.2)).abs() <= 3);
+
+        // Light terminal backgrounds fade tails upward toward the light background.
+        let light_bg = (240u8, 240u8, 245u8);
+        let (light_tail, _) = shade_truecolor_cell(
+            light_bg,
+            true,
+            (0, 140, 50),
+            false,
+            true,
+            0.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let (light_head, _) = shade_truecolor_cell(
+            light_bg,
+            true,
+            (0, 140, 50),
+            true,
+            true,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        assert!(luma(light_tail) > luma(light_head));
+
+        let (flat_near, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            false,
+            0.9,
+            BoldMode::Occasional,
+            false,
+        );
+        let (flat_tail, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            false,
+            0.05,
+            BoldMode::Occasional,
+            false,
+        );
+        assert_eq!(flat_near, flat_tail);
+
+        // ANSI fallback dims trailing glyphs and bolds upper glyphs.
+        let (_, ansi_tail) =
+            shade_ansi_cell(Color::Green, false, true, 0.1, BoldMode::Occasional, false);
+        let (_, ansi_near) =
+            shade_ansi_cell(Color::Green, false, true, 0.9, BoldMode::Occasional, false);
+        assert_eq!(ansi_tail, Intensity::Dim);
+        assert_eq!(ansi_near, Intensity::Bold);
+    }
+
+    #[test]
+    fn render_diff_resets_intensity_between_bold_and_dim() {
+        let mut opts = test_opts();
+        opts.truecolor = false;
+        let mut field = MatrixField::with_seed(4, 2, opts, 1);
+        field.curr[0] = Cell {
+            ch: 'A',
+            fg: Some(Color::Green),
+            intensity: Intensity::Bold,
+            continuation: false,
+        };
+        field.curr[1] = Cell {
+            ch: 'B',
+            fg: Some(Color::Green),
+            intensity: Intensity::Dim,
+            continuation: false,
+        };
+        field.curr[2] = Cell {
+            ch: 'C',
+            fg: Some(Color::Green),
+            intensity: Intensity::Normal,
+            continuation: false,
+        };
+        let mut buf = Vec::new();
+        field.render_diff(&mut buf).unwrap();
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(
+            rendered.contains("\x1b[22m\x1b[2m"),
+            "expected NormalIntensity before Dim transition, got {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn old_style_and_multi_stream_exit_preserve_monotonic_fade() {
+        fn luma(c: Color) -> u16 {
+            match c {
+                Color::Rgb { r, g, b } => u16::from(r) + u16::from(g) + u16::from(b),
+                other => panic!("expected Color::Rgb, got {other:?}"),
+            }
+        }
+
+        // A short stream exiting at the bottom keeps its own exiting_length even after
+        // a much longer stream spawns above and overwrites `col.length`.
+        let mut field = MatrixField::with_seed(2, 12, test_opts(), 1);
+        let col = &mut field.streams[0];
+        col.length = 30;
+        col.exiting_length = 4;
+        col.spawning_remaining = 0;
+        col.glyphs = vec![None; 12];
+        col.heads = vec![false; 12];
+        col.glyphs[9..12].fill(Some('ｦ'));
+        field.recompose();
+        let tail_luma = luma(field.cells()[9 * 2].fg.unwrap());
+        let bottom_luma = luma(field.cells()[11 * 2].fg.unwrap());
+        assert!(
+            bottom_luma > tail_luma * 2,
+            "exiting short stream should not snap dim because of newer upper stream: bottom={bottom_luma}, tail={tail_luma}"
+        );
+
+        // Old-style spawning updates `spawning_remaining` so row 0 stays bright while spawning.
+        let mut old_opts = test_opts();
+        old_opts.old_style = true;
+        let mut old = MatrixField::with_seed(2, 12, old_opts, 1);
+        old.streams[0].old_emitting = false;
+        old.streams[0].old_remaining = 0;
+        old.step();
+        old.step();
+        assert!(old.streams[0].spawning_remaining > 0 || old.streams[0].length <= 2);
+        let row0 = old.cells()[0].fg.unwrap();
+        let row1 = old.cells()[2].fg.unwrap();
+        assert!(luma(row1) >= luma(row0));
     }
 
     #[test]

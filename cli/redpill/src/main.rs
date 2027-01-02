@@ -18,7 +18,7 @@ use redpill::{
     lock::{trigger_lock, FocusMonitor},
     matrix::{Charset, MatrixField, MatrixOptions},
     powernap::run_powernap,
-    theme::MatrixColor,
+    theme::{probe_terminal_colors, MatrixColor, TerminalColors},
     update,
 };
 use std::io::{self, BufWriter, IsTerminal};
@@ -123,6 +123,7 @@ fn handle_interactive_key(field: &mut MatrixField, key: KeyEvent) -> bool {
             field.opts.speed = (d as u8) - b'0';
         }
         KeyCode::Char('a') => field.toggle_async(),
+        KeyCode::Char('f') => field.opts.fade = !field.opts.fade,
         KeyCode::Char('b') => field.opts.bold = BoldMode::Occasional,
         KeyCode::Char('B') => field.opts.bold = BoldMode::All,
         KeyCode::Char('n') => field.opts.bold = BoldMode::None,
@@ -198,6 +199,11 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
     };
 
     let mut term = TerminalGuard::enter(cfg.lock)?;
+    let terminal_colors = if cfg.truecolor {
+        probe_terminal_colors()
+    } else {
+        TerminalColors::default()
+    };
     let mut focus_lost = false;
     let mut loop_err: Option<anyhow::Error> = None;
 
@@ -209,6 +215,9 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
             bold: cfg.bold,
             charset: Charset::resolve(cfg.charset),
             async_scroll: cfg.async_scroll,
+            fade: cfg.fade,
+            truecolor: cfg.truecolor,
+            terminal_colors,
             speed: cfg.speed,
             old_style: cfg.old_style,
             shimmer: cfg.shimmer,
@@ -276,6 +285,8 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
                         if handle_interactive_key(&mut field, key) {
                             break;
                         }
+                        field.recompose();
+                        field.render_diff(&mut out)?;
                     }
                     _ => {}
                 }
