@@ -10,7 +10,7 @@ first release.
 
 ### Continuous Integration
 
-* **release:** rewrite release-please PR links to /pull/N ([#38](https://github.com/jdurand/tools/issues/38)) ([ec7292d](https://github.com/jdurand/tools/commit/ec7292da1870b5d9b72b2e4d904ed7729c238b82))
+* **release:** rewrite release-please PR links to /pull/N ([#38](https://github.com/jdurand/tools/pull/38)) ([ec7292d](https://github.com/jdurand/tools/commit/ec7292da1870b5d9b72b2e4d904ed7729c238b82))
 
 ## [0.3.1](https://github.com/jdurand/tools/compare/mux-v0.3.0...mux-v0.3.1) (2026-12-31)
 
