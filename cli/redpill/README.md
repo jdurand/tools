@@ -51,7 +51,7 @@ redpill doctor --json          # Machine-readable compatibility report
 
 ### Compatibility aliases
 
-- `matrix-nap ...`: runs Matrix rain mode with full flag compatibility (`-C`, `-r`, `-b`, `-B`, `-n`, `-c`, `-a`, `-u`, `-m`, `-o`, `-s`, `--color`, `--rainbow`, `--font-size`, `--ascii`, `--no-jp`, `--lock`).
+- `matrix-nap ...`: runs Matrix rain mode with flag compatibility (`-C`, `-r`, `-b`, `-B`, `-n`, `-c`, `-u`, `-m`, `-o`, `-s`, `--color`, `--rainbow`, `--font-size`, `--ascii`, `--no-jp`, `--sync`, `--lock`).
 - `powernap [<duration>]`: runs display-off stay-awake mode (`redpill --blank`).
 
 ### Theme integration
