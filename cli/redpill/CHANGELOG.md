@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/jdurand/tools/compare/redpill-v0.2.1...redpill-v0.3.0) (2027-01-02)
+
+
+### Features
+
+* **redpill:** add redpill doctor diagnostics subcommand ([#24](https://github.com/jdurand/tools/issues/24)) ([ac27ff8](https://github.com/jdurand/tools/commit/ac27ff83c49abf317afe658426e6dac1b3b3c24c))
+
 ## [0.2.1](https://github.com/jdurand/tools/compare/redpill-v0.2.0...redpill-v0.2.1) (2027-01-01)
 
 
