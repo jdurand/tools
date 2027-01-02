@@ -1,6 +1,7 @@
 # Rust build artifacts
 target/
 cli/mux/bin/
+cli/redpill/bin/
 
 # Debug files
 *.pdb
