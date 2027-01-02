@@ -216,6 +216,7 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
             bold: cfg.bold,
             charset: Charset::resolve(cfg.charset),
             async_scroll: cfg.async_scroll,
+            fractional_speed: cfg.fractional_speed,
             fade: cfg.fade,
             depth: cfg.depth,
             truecolor: cfg.truecolor,

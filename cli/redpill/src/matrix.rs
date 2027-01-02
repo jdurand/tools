@@ -54,6 +54,12 @@ impl Charset {
     }
 }
 
+/// Fixed-point denominator for column velocity (divisible by 1, 2, and 3 so
+/// classic discrete async periods 1..=3 map cleanly alongside fractional speeds).
+const VELOCITY_SCALE: u16 = 600;
+const MIN_FRACTIONAL_VELOCITY: u16 = 150;
+const DISCRETE_VELOCITIES: [u16; 3] = [600, 300, 200];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Intensity {
     #[default]
@@ -98,10 +104,10 @@ struct Column {
     exiting_length: usize,
     /// Blank ticks to wait while row 0 is empty before starting the next stream.
     spaces: i32,
-    /// Per-column update period (1..=3 in async mode, 1 in sync mode).
-    speed: u8,
-    /// Tick counter for async mode.
-    tick: u8,
+    /// Per-column advance velocity in `1..=VELOCITY_SCALE` (`VELOCITY_SCALE` = 1 row/tick).
+    velocity: u16,
+    /// Fixed-point accumulator; advances a row whenever `accum >= VELOCITY_SCALE`.
+    accum: u16,
     /// Per-row glyph buffer (`None` = blank).
     glyphs: Vec<Option<char>>,
     /// Per-row white lead-head marker.
@@ -115,19 +121,39 @@ struct Column {
     old_remaining: i32,
 }
 
+fn pick_velocity(async_scroll: bool, fractional_speed: bool, rng: &mut fastrand::Rng) -> u16 {
+    if !async_scroll {
+        VELOCITY_SCALE
+    } else if fractional_speed {
+        rng.u16(MIN_FRACTIONAL_VELOCITY..=VELOCITY_SCALE)
+    } else {
+        DISCRETE_VELOCITIES[rng.usize(..DISCRETE_VELOCITIES.len())]
+    }
+}
+
 impl Column {
-    fn new(rows: usize, rng: &mut fastrand::Rng, async_scroll: bool) -> Self {
+    fn new(
+        rows: usize,
+        rng: &mut fastrand::Rng,
+        async_scroll: bool,
+        fractional_speed: bool,
+    ) -> Self {
         let max_space = (rows as i32).max(2);
         let initial_space = rng.i32(0..max_space);
         let length = random_stream_length(rows, rng);
-        let speed = if async_scroll { rng.u8(1..=3) } else { 1 };
+        let velocity = pick_velocity(async_scroll, fractional_speed, rng);
+        let accum = if async_scroll && fractional_speed {
+            rng.u16(0..VELOCITY_SCALE)
+        } else {
+            0
+        };
         Self {
             length,
             spawning_remaining: 0,
             exiting_length: 0,
             spaces: initial_space,
-            speed,
-            tick: 0,
+            velocity,
+            accum,
             glyphs: vec![None; rows],
             heads: vec![false; rows],
             bolds: vec![false; rows],
@@ -149,14 +175,20 @@ impl Column {
         self.exiting_length = 0;
     }
 
-    /// Normalized depth gain in `0.38..=1.0` based on column speed:
+    /// Normalized depth gain in `0.38..=1.0` based on column velocity:
     /// fast columns read as bright foreground, slow columns as dim background.
-    fn depth_gain(&self) -> f32 {
-        match self.speed {
-            0 | 1 => 1.0,
-            2 => 0.69,
-            _ => 0.38,
+    fn depth_gain(&self, fractional_speed: bool) -> f32 {
+        if !fractional_speed {
+            return match self.velocity {
+                600 => 1.0,
+                300 => 0.69,
+                _ => 0.38,
+            };
         }
+        let span = f32::from(VELOCITY_SCALE - MIN_FRACTIONAL_VELOCITY);
+        let norm = (f32::from(self.velocity.saturating_sub(MIN_FRACTIONAL_VELOCITY)) / span)
+            .clamp(0.0, 1.0);
+        0.38 + 0.62 * norm
     }
 }
 
@@ -210,6 +242,7 @@ pub struct MatrixOptions {
     pub bold: BoldMode,
     pub charset: Charset,
     pub async_scroll: bool,
+    pub fractional_speed: bool,
     pub fade: bool,
     pub depth: bool,
     pub truecolor: bool,
@@ -245,7 +278,7 @@ impl MatrixField {
         let rows = rows as usize;
         let stream_count = cols.div_ceil(2);
         let streams = (0..stream_count)
-            .map(|_| Column::new(rows, &mut rng, opts.async_scroll))
+            .map(|_| Column::new(rows, &mut rng, opts.async_scroll, opts.fractional_speed))
             .collect();
         let size = cols.saturating_mul(rows);
         Self {
@@ -286,8 +319,12 @@ impl MatrixField {
             col.resize(rows, &mut self.rng);
         }
         while self.streams.len() < stream_count {
-            self.streams
-                .push(Column::new(rows, &mut self.rng, self.opts.async_scroll));
+            self.streams.push(Column::new(
+                rows,
+                &mut self.rng,
+                self.opts.async_scroll,
+                self.opts.fractional_speed,
+            ));
         }
         self.streams.truncate(stream_count);
         let size = cols.saturating_mul(rows);
@@ -300,12 +337,16 @@ impl MatrixField {
     pub fn toggle_async(&mut self) {
         self.opts.async_scroll = !self.opts.async_scroll;
         for col in &mut self.streams {
-            col.speed = if self.opts.async_scroll {
-                self.rng.u8(1..=3)
+            col.velocity = pick_velocity(
+                self.opts.async_scroll,
+                self.opts.fractional_speed,
+                &mut self.rng,
+            );
+            col.accum = if self.opts.async_scroll && self.opts.fractional_speed {
+                self.rng.u16(0..VELOCITY_SCALE)
             } else {
-                1
+                0
             };
-            col.tick = 0;
         }
     }
 
@@ -323,11 +364,11 @@ impl MatrixField {
 
         for col in &mut self.streams {
             if async_scroll {
-                col.tick = col.tick.wrapping_add(1);
-                if col.tick < col.speed {
+                col.accum = col.accum.saturating_add(col.velocity);
+                if col.accum < VELOCITY_SCALE {
                     continue;
                 }
-                col.tick = 0;
+                col.accum -= VELOCITY_SCALE;
             }
 
             if old_style {
@@ -363,7 +404,11 @@ impl MatrixField {
                 break;
             }
 
-            let depth_gain = if depth_enabled { col.depth_gain() } else { 1.0 };
+            let depth_gain = if depth_enabled {
+                col.depth_gain(self.opts.fractional_speed)
+            } else {
+                1.0
+            };
 
             // Walk contiguous runs so each glyph knows its normalized position along its trail.
             let mut y = 0;
@@ -897,6 +942,7 @@ mod tests {
             bold: BoldMode::Occasional,
             charset: Charset::Japanese,
             async_scroll: false,
+            fractional_speed: true,
             fade: true,
             depth: true,
             truecolor: true,
@@ -1030,17 +1076,79 @@ mod tests {
     fn async_scroll_assigns_varying_column_speeds_and_toggles_cleanly() {
         let mut opts = test_opts();
         opts.async_scroll = true;
+        opts.fractional_speed = true;
         let mut field = MatrixField::with_seed(60, 20, opts, 17);
-        let speeds: Vec<u8> = field.streams.iter().map(|c| c.speed).collect();
-        assert!(speeds.iter().all(|&s| (1..=3).contains(&s)));
+        let velocities: Vec<u16> = field.streams.iter().map(|c| c.velocity).collect();
+        assert!(velocities
+            .iter()
+            .all(|&v| (MIN_FRACTIONAL_VELOCITY..=VELOCITY_SCALE).contains(&v)));
+        let distinct: std::collections::HashSet<u16> = velocities.iter().copied().collect();
         assert!(
-            speeds.contains(&1) && speeds.contains(&2) && speeds.contains(&3),
-            "expected columns across speeds 1..=3, got {speeds:?}"
+            distinct.len() > 10,
+            "expected many distinct fractional velocities, got {}",
+            distinct.len()
         );
 
         field.toggle_async();
         assert!(!field.opts.async_scroll);
-        assert!(field.streams.iter().all(|c| c.speed == 1));
+        assert!(field.streams.iter().all(|c| c.velocity == VELOCITY_SCALE));
+        assert!(field.streams.iter().all(|c| c.accum == 0));
+
+        // Round-trip back to async restores fractional velocities.
+        field.toggle_async();
+        assert!(field.opts.async_scroll);
+        assert!(field
+            .streams
+            .iter()
+            .all(|c| (MIN_FRACTIONAL_VELOCITY..=VELOCITY_SCALE).contains(&c.velocity)));
+
+        let mut disc_opts = test_opts();
+        disc_opts.async_scroll = true;
+        disc_opts.fractional_speed = false;
+        let mut disc = MatrixField::with_seed(60, 20, disc_opts, 17);
+        let disc_v: Vec<u16> = disc.streams.iter().map(|c| c.velocity).collect();
+        assert!(disc_v.iter().all(|v| DISCRETE_VELOCITIES.contains(v)));
+        assert!(DISCRETE_VELOCITIES.iter().all(|v| disc_v.contains(v)));
+        assert!(disc.streams.iter().all(|c| c.accum == 0));
+
+        // Widening resize in discrete mode preserves the 3 discrete tiers.
+        disc.resize(80, 20);
+        assert!(disc
+            .streams
+            .iter()
+            .all(|c| DISCRETE_VELOCITIES.contains(&c.velocity)));
+
+        // Discrete depth_gain preserves exact 3-tier values; fractional interpolates smoothly.
+        let mut col = Column::new(10, &mut fastrand::Rng::with_seed(1), true, false);
+        col.velocity = 600;
+        assert!((col.depth_gain(false) - 1.0).abs() < 1e-6);
+        col.velocity = 300;
+        assert!((col.depth_gain(false) - 0.69).abs() < 1e-6);
+        col.velocity = 200;
+        assert!((col.depth_gain(false) - 0.38).abs() < 1e-6);
+        col.velocity = 150;
+        assert!((col.depth_gain(true) - 0.38).abs() < 1e-6);
+        col.velocity = 375;
+        assert!((col.depth_gain(true) - 0.69).abs() < 1e-6);
+        col.velocity = 600;
+        assert!((col.depth_gain(true) - 1.0).abs() < 1e-6);
+
+        // Verify fixed-point accumulator step cadence over 12 ticks.
+        for (vel, expected_steps) in [(600, 12), (450, 9), (300, 6), (200, 4), (150, 3)] {
+            let mut accum = 0u16;
+            let mut steps = 0usize;
+            for _ in 0..12 {
+                accum = accum.saturating_add(vel);
+                if accum >= VELOCITY_SCALE {
+                    accum -= VELOCITY_SCALE;
+                    steps += 1;
+                }
+            }
+            assert_eq!(
+                steps, expected_steps,
+                "unexpected cadence for velocity {vel}"
+            );
+        }
     }
 
     #[test]
