@@ -40,7 +40,7 @@ redpill --no-screensaver       # Interactive mode (q/Esc/Ctrl+C exits; 0-9 speed
 redpill -k -M "Wake up, Neo"   # Intense glyph mutation with a centered message overlay
 redpill --static               # Stationary trails (disable default subtle shimmer)
 redpill --sync                 # Uniform column speed (disable default async scroll; or --no-fractional)
-redpill --no-fade --no-depth   # Flat classic brightness (also: --ansi)
+redpill --no-fade --no-depth   # Flat classic brightness (also: --no-flash, --ansi)
 redpill brew install xyz -y    # Stay awake while running a task (interactive prompts & Ctrl+C pass through)
 redpill -d -- cargo test       # Keep both system and display awake while running a command
 redpill --lock brew upgrade    # Stay awake during command, then lock screen when it finishes

@@ -219,6 +219,7 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
             fractional_speed: cfg.fractional_speed,
             fade: cfg.fade,
             depth: cfg.depth,
+            flash: cfg.flash,
             truecolor: cfg.truecolor,
             terminal_colors,
             speed: cfg.speed,
