@@ -2,8 +2,8 @@ use anyhow::{anyhow, bail, Result};
 use crossterm::{
     cursor,
     event::{
-        self, DisableFocusChange, EnableFocusChange, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
     style::{Attribute, SetAttribute},
@@ -18,6 +18,7 @@ use redpill::{
     lock::{trigger_lock, FocusMonitor},
     matrix::{Charset, MatrixField, MatrixOptions},
     powernap::run_powernap,
+    screensaver,
     theme::{probe_terminal_colors, MatrixColor, TerminalColors},
     update,
 };
@@ -29,29 +30,38 @@ use std::time::{Duration, Instant};
 
 struct TerminalGuard {
     focus_events: bool,
+    mouse_capture: bool,
     active: bool,
 }
 
 impl TerminalGuard {
-    fn enter(focus_events: bool) -> io::Result<Self> {
+    fn enter(focus_events: bool, mouse_capture: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let mut stdout = io::stdout();
-        let res = if focus_events {
-            execute!(
-                stdout,
-                EnterAlternateScreen,
-                cursor::Hide,
-                EnableFocusChange
-            )
-        } else {
-            execute!(stdout, EnterAlternateScreen, cursor::Hide)
-        };
+        let res = (|| -> io::Result<()> {
+            execute!(stdout, EnterAlternateScreen, cursor::Hide)?;
+            if focus_events {
+                execute!(stdout, EnableFocusChange)?;
+            }
+            if mouse_capture {
+                execute!(stdout, EnableMouseCapture)?;
+            }
+            Ok(())
+        })();
         if let Err(e) = res {
+            let _ = execute!(
+                stdout,
+                DisableMouseCapture,
+                DisableFocusChange,
+                cursor::Show,
+                LeaveAlternateScreen
+            );
             let _ = terminal::disable_raw_mode();
             return Err(e);
         }
         Ok(Self {
             focus_events,
+            mouse_capture,
             active: true,
         })
     }
@@ -62,22 +72,14 @@ impl TerminalGuard {
         }
         self.active = false;
         let mut stdout = io::stdout();
-        if self.focus_events {
-            let _ = execute!(
-                stdout,
-                SetAttribute(Attribute::Reset),
-                DisableFocusChange,
-                cursor::Show,
-                LeaveAlternateScreen
-            );
-        } else {
-            let _ = execute!(
-                stdout,
-                SetAttribute(Attribute::Reset),
-                cursor::Show,
-                LeaveAlternateScreen
-            );
+        let _ = execute!(stdout, SetAttribute(Attribute::Reset));
+        if self.mouse_capture {
+            let _ = execute!(stdout, DisableMouseCapture);
         }
+        if self.focus_events {
+            let _ = execute!(stdout, DisableFocusChange);
+        }
+        let _ = execute!(stdout, cursor::Show, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -180,14 +182,19 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
         bail!("stdout is not a terminal");
     }
 
-    let mut inhibitor = InhibitorGuard::start(
-        InhibitMode::DisplayAndSystem,
-        cfg.duration,
-        cfg.invoked.as_str(),
-    );
-    if inhibitor.active_adapters().is_empty() {
-        bail!("could not start any sleep inhibitor");
-    }
+    let mut inhibitor = if cfg.inhibit {
+        let guard = InhibitorGuard::start(
+            InhibitMode::DisplayAndSystem,
+            cfg.duration,
+            cfg.invoked.as_str(),
+        );
+        if guard.active_adapters().is_empty() {
+            bail!("could not start any sleep inhibitor");
+        }
+        Some(guard)
+    } else {
+        None
+    };
 
     let mut font_guard = match cfg.font_size {
         Some(spec) => FontSizeGuard::apply(spec),
@@ -200,7 +207,7 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
         None
     };
 
-    let mut term = TerminalGuard::enter(cfg.lock)?;
+    let mut term = TerminalGuard::enter(cfg.lock, cfg.exit_on_mouse)?;
     let terminal_colors = if cfg.truecolor {
         probe_terminal_colors()
     } else {
@@ -246,8 +253,10 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
                     break;
                 }
             }
-            if !inhibitor.is_alive() {
-                return Err(anyhow!("sleep inhibitor exited unexpectedly"));
+            if let Some(guard) = inhibitor.as_mut() {
+                if !guard.is_alive() {
+                    return Err(anyhow!("sleep inhibitor exited unexpectedly"));
+                }
             }
             if let Some(mon) = focus_monitor.as_ref() {
                 if mon.focus_lost() {
@@ -284,6 +293,18 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
                         focus_lost = true;
                         break;
                     }
+                    Event::Mouse(mouse)
+                        if cfg.exit_on_mouse
+                            && start.elapsed() >= Duration::from_millis(400)
+                            && matches!(
+                                mouse.kind,
+                                MouseEventKind::Moved
+                                    | MouseEventKind::Down(_)
+                                    | MouseEventKind::Drag(_)
+                            ) =>
+                    {
+                        break;
+                    }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         if cfg.screensaver {
                             break;
@@ -312,7 +333,9 @@ fn run_matrix(cfg: &RunConfig, signals: &SignalFlags) -> Result<()> {
         mon.stop();
     }
     font_guard.reset_if_safe(focus_lost);
-    inhibitor.stop();
+    if let Some(mut guard) = inhibitor.take() {
+        guard.stop();
+    }
 
     let lock_res = if cfg.lock { trigger_lock() } else { Ok(()) };
 
@@ -354,6 +377,26 @@ fn main() -> ExitCode {
             }
             Ok(doctor::DoctorCommand::Run(opts)) => {
                 ExitCode::from(doctor::run_doctor(invoked, opts) as u8)
+            }
+            Err(msg) => {
+                eprintln!("{}: {msg}", invoked.as_str());
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    if let Some(res) = screensaver::parse_screensaver(&argv) {
+        let invoked = argv
+            .first()
+            .map(|s| InvokedAs::from_arg0(s))
+            .unwrap_or(InvokedAs::Redpill);
+        return match res {
+            Ok(screensaver::ScreensaverCommand::Help) => {
+                println!("{}", screensaver::help_text(invoked));
+                ExitCode::SUCCESS
+            }
+            Ok(screensaver::ScreensaverCommand::Run(req)) => {
+                ExitCode::from(screensaver::run_screensaver(invoked, req) as u8)
             }
             Err(msg) => {
                 eprintln!("{}: {msg}", invoked.as_str());

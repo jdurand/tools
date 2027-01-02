@@ -89,6 +89,8 @@ pub struct RunConfig {
     pub shimmer: ShimmerMode,
     pub message: Option<String>,
     pub screensaver: bool,
+    pub exit_on_mouse: bool,
+    pub inhibit: bool,
     pub lock: bool,
     pub keep_display: bool,
     pub font_size: Option<FontSizeSpec>,
@@ -202,6 +204,14 @@ struct RawArgs {
     #[arg(long = "no-screensaver", action = ArgAction::SetTrue)]
     no_screensaver: bool,
 
+    /// Also exit on mouse movement or clicks (for OS idle screensaver launchers)
+    #[arg(long = "exit-on-mouse", action = ArgAction::SetTrue)]
+    exit_on_mouse: bool,
+
+    /// Run rain without inhibiting system/display sleep (for OS idle screensavers)
+    #[arg(long = "no-inhibit", action = ArgAction::SetTrue)]
+    no_inhibit: bool,
+
     /// Lock screen when terminal loses focus or duration expires
     #[arg(long = "lock", action = ArgAction::SetTrue)]
     lock: bool,
@@ -295,6 +305,7 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    {name} [<duration>] [options]\n  \
                    {name} [options] [--] <command> [args...]\n  \
                    {name} powernap [<duration>]\n  \
+                   {name} screensaver <install|update|fix|status|uninstall>\n  \
                    {name} doctor [--json]\n  \
                    {name} update [--check] [--version VER] [--force]\n\n\
                  DURATION:\n  \
@@ -328,6 +339,8 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                                          Disable trail glyph shimmer (stationary trails)\n  \
                    -M, --message <text>  Display a centered message over the rain\n  \
                    --no-screensaver      Stay open on keypress (q/Esc/Ctrl+C to exit; live keys)\n  \
+                   --exit-on-mouse       Also exit on mouse movement or click (for idle launchers)\n  \
+                   --no-inhibit          Run Matrix rain without preventing system/display sleep\n  \
                    --lock                Lock screen on focus loss, timeout, or command completion\n  \
                    -d, --keep-display    Also prevent display sleep when wrapping a command\n  \
                    --blank, --display-off\n                        \
@@ -628,6 +641,8 @@ pub fn parse_cli_with_defaults(
         shimmer,
         message: raw.message,
         screensaver,
+        exit_on_mouse: raw.exit_on_mouse,
+        inhibit: !raw.no_inhibit,
         lock: raw.lock,
         keep_display: raw.keep_display,
         font_size,

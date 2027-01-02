@@ -53,6 +53,7 @@ upload_names = [
 expected_uploads = [
     "${{ needs.verify.outputs.tool }}-aarch64-apple-darwin",
     "${{ needs.verify.outputs.tool }}-x86_64-apple-darwin",
+    "${{ needs.verify.outputs.tool }}-macos-screensaver",
 ]
 if upload_names != expected_uploads:
     fail(f"unexpected macOS artifact names: {upload_names}")
