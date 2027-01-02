@@ -136,9 +136,13 @@ struct RawArgs {
     #[arg(short = 'n', long = "no-bold", action = ArgAction::SetTrue)]
     no_bold: bool,
 
-    /// Asynchronous scroll (per-column speeds)
+    /// Asynchronous scroll with varying per-column speeds (default)
     #[arg(short = 'a', long = "async", action = ArgAction::SetTrue)]
     async_scroll: bool,
+
+    /// Synchronous scroll (uniform speed across all columns)
+    #[arg(long = "sync", alias = "no-async", action = ArgAction::SetTrue)]
+    sync_scroll: bool,
 
     /// Screen update delay 0-10 (0 fastest, 10 slowest, default 4)
     #[arg(short = 'u', long = "speed", value_name = "0-10", default_value_t = 4)]
@@ -278,7 +282,8 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                    -b, --bold            Occasional bold characters (default)\n  \
                    -B, --all-bold        All bold characters\n  \
                    -n, --no-bold         Disable bold characters\n  \
-                   -a, --async           Asynchronous scroll\n  \
+                   -a, --async           Asynchronous scroll with varying column speeds (default)\n  \
+                   --sync, --no-async    Synchronous scroll (uniform speed across all columns)\n  \
                    -u, --speed <0-10>    Screen update delay (default: 4)\n  \
                    -o, --old-style       Old-style scrolling\n  \
                    -k, --changes         Lively glyph mutation while scrolling (default: subtle shimmer)\n  \
@@ -393,6 +398,34 @@ fn resolve_shimmer(argv: &[String], raw: &RawArgs) -> ShimmerMode {
         ShimmerMode::Subtle
     } else {
         mode
+    }
+}
+
+fn resolve_async_scroll(argv: &[String], raw: &RawArgs) -> bool {
+    let mut enabled = true;
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        match arg.as_str() {
+            "-a" | "--async" => enabled = true,
+            "--sync" | "--no-async" => enabled = false,
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 => {
+                for ch in s.chars().skip(1) {
+                    match ch {
+                        'a' => enabled = true,
+                        'C' | 'u' | 'M' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !(raw.async_scroll || raw.sync_scroll) {
+        true
+    } else {
+        enabled
     }
 }
 
@@ -557,6 +590,7 @@ pub fn parse_cli_with_default_color(
     let bold = resolve_bold_mode(&effective_argv, &raw);
     let charset = resolve_charset(&effective_argv, &raw);
     let shimmer = resolve_shimmer(&effective_argv, &raw);
+    let async_scroll = resolve_async_scroll(&effective_argv, &raw);
 
     // Screensaver mode (exit on any key) is ON by default unless --no-screensaver is given.
     let screensaver = !raw.no_screensaver || raw.screensaver;
@@ -569,7 +603,7 @@ pub fn parse_cli_with_default_color(
         rainbow: raw.rainbow,
         bold,
         charset,
-        async_scroll: raw.async_scroll,
+        async_scroll,
         speed: raw.speed,
         old_style: raw.old_style,
         shimmer,
@@ -614,6 +648,7 @@ mod tests {
         assert_eq!(cfg.color, MatrixColor::Green);
         assert_eq!(cfg.bold, BoldMode::Occasional);
         assert_eq!(cfg.charset, CharsetPreference::Auto);
+        assert!(cfg.async_scroll);
         assert_eq!(cfg.speed, 4);
         assert_eq!(cfg.shimmer, ShimmerMode::Subtle);
         assert!(cfg.screensaver);
@@ -720,6 +755,43 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(cfg.shimmer, ShimmerMode::Off);
+    }
+
+    #[test]
+    fn async_scroll_defaults_on_and_respects_last_flag() {
+        for flag in ["--sync", "--no-async"] {
+            let CliAction::Run(cfg) =
+                parse_cli_with_default_color(&args(&["redpill", flag]), MatrixColor::Cyan).unwrap()
+            else {
+                panic!("expected Run for {flag}");
+            };
+            assert!(!cfg.async_scroll, "expected sync mode for {flag}");
+        }
+
+        let CliAction::Run(cfg) =
+            parse_cli_with_default_color(&args(&["redpill", "--sync", "-a"]), MatrixColor::Cyan)
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(cfg.async_scroll);
+
+        let CliAction::Run(cfg) =
+            parse_cli_with_default_color(&args(&["redpill", "--sync", "-ba"]), MatrixColor::Cyan)
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(cfg.async_scroll);
+
+        let CliAction::Run(cfg) = parse_cli_with_default_color(
+            &args(&["redpill", "-a", "--no-async"]),
+            MatrixColor::Cyan,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(!cfg.async_scroll);
     }
 
     #[test]

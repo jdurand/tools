@@ -39,6 +39,7 @@ redpill --font-size -4         # Temporarily shrink terminal font size, restore 
 redpill --no-screensaver       # Interactive mode (q/Esc/Ctrl+C exits; 0-9 speed, a async, k shimmer, b/B/n bold, r rainbow, p pause)
 redpill -k -M "Wake up, Neo"   # Intense glyph mutation with a centered message overlay
 redpill --static               # Stationary trails (disable default subtle shimmer)
+redpill --sync                 # Uniform column speed (disable default async scroll)
 redpill brew install xyz -y    # Stay awake while running a task (interactive prompts & Ctrl+C pass through)
 redpill -d -- cargo test       # Keep both system and display awake while running a command
 redpill --lock brew upgrade    # Stay awake during command, then lock screen when it finishes

@@ -750,4 +750,21 @@ mod tests {
         }
         assert_eq!(field.cells().len(), 60 * 25);
     }
+
+    #[test]
+    fn async_scroll_assigns_varying_column_speeds_and_toggles_cleanly() {
+        let mut opts = test_opts();
+        opts.async_scroll = true;
+        let mut field = MatrixField::with_seed(60, 20, opts, 17);
+        let speeds: Vec<u8> = field.streams.iter().map(|c| c.speed).collect();
+        assert!(speeds.iter().all(|&s| (1..=3).contains(&s)));
+        assert!(
+            speeds.contains(&1) && speeds.contains(&2) && speeds.contains(&3),
+            "expected columns across speeds 1..=3, got {speeds:?}"
+        );
+
+        field.toggle_async();
+        assert!(!field.opts.async_scroll);
+        assert!(field.streams.iter().all(|c| c.speed == 1));
+    }
 }
