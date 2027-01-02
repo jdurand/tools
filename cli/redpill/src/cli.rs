@@ -81,6 +81,7 @@ pub struct RunConfig {
     pub fractional_speed: bool,
     pub fade: bool,
     pub depth: bool,
+    pub flash: bool,
     pub truecolor: bool,
     pub speed: u8,
     pub old_style: bool,
@@ -159,6 +160,10 @@ struct RawArgs {
     /// Disable speed-linked depth brightness (uniform column brightness)
     #[arg(long = "no-depth", action = ArgAction::SetTrue)]
     no_depth: bool,
+
+    /// Disable phosphor flash on glyph mutation
+    #[arg(long = "no-flash", action = ArgAction::SetTrue)]
+    no_flash: bool,
 
     /// Use terminal ANSI 16-color intensity tiers instead of 24-bit RGB gradients
     #[arg(long = "no-truecolor", alias = "ansi", action = ArgAction::SetTrue)]
@@ -307,6 +312,7 @@ pub fn help_text(invoked: InvokedAs, default_color: MatrixColor) -> String {
                                          Use 3-tier discrete column speeds instead of fractional\n  \
                    --no-fade             Disable tail brightness fade (flat trails)\n  \
                    --no-depth            Disable speed-linked depth brightness\n  \
+                   --no-flash            Disable phosphor flash when glyphs mutate\n  \
                    --no-truecolor, --ansi\n                        \
                                          Use ANSI palette colors instead of 24-bit RGB shading\n  \
                    -u, --speed <0-10>    Scroll speed: 0 slowest, 10 fastest (default: 7)\n  \
@@ -608,6 +614,7 @@ pub fn parse_cli_with_defaults(
         fractional_speed: !raw.no_fractional,
         fade: !raw.no_fade,
         depth: !raw.no_depth,
+        flash: !raw.no_flash,
         truecolor: !raw.no_truecolor && default_truecolor,
         speed: raw.speed,
         old_style: raw.old_style,
@@ -657,6 +664,7 @@ mod tests {
         assert!(cfg.fractional_speed);
         assert!(cfg.fade);
         assert!(cfg.depth);
+        assert!(cfg.flash);
         assert_eq!(cfg.speed, 7);
         assert_eq!(cfg.shimmer, ShimmerMode::Subtle);
         assert!(cfg.screensaver);
@@ -838,6 +846,14 @@ mod tests {
             };
             assert!(!cfg.fractional_speed, "expected discrete mode for {flag}");
         }
+
+        let CliAction::Run(cfg) =
+            parse_cli_with_default_color(&args(&["redpill", "--no-flash"]), MatrixColor::Green)
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(!cfg.flash);
     }
 
     #[test]

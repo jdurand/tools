@@ -59,6 +59,8 @@ impl Charset {
 const VELOCITY_SCALE: u16 = 600;
 const MIN_FRACTIONAL_VELOCITY: u16 = 150;
 const DISCRETE_VELOCITIES: [u16; 3] = [600, 300, 200];
+/// Number of global frame ticks a mutated glyph glows with phosphor re-excitation.
+const FLASH_TICKS: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Intensity {
@@ -114,6 +116,8 @@ struct Column {
     heads: Vec<bool>,
     /// Per-row bold highlight bit (used in `BoldMode::Occasional`).
     bolds: Vec<bool>,
+    /// Per-row remaining phosphor flash frames after glyph mutation.
+    flashes: Vec<u8>,
     /// Per-row color for rainbow mode (`-r`).
     rainbow_colors: Vec<MatrixColor>,
     /// Old-style (`-o`) emitter state.
@@ -157,6 +161,7 @@ impl Column {
             glyphs: vec![None; rows],
             heads: vec![false; rows],
             bolds: vec![false; rows],
+            flashes: vec![0; rows],
             rainbow_colors: vec![MatrixColor::Green; rows],
             old_emitting: false,
             old_remaining: initial_space,
@@ -167,6 +172,7 @@ impl Column {
         self.glyphs.resize(rows, None);
         self.heads.resize(rows, false);
         self.bolds.resize(rows, false);
+        self.flashes.resize(rows, 0);
         self.rainbow_colors.resize(rows, MatrixColor::Green);
         if self.length > rows {
             self.length = random_stream_length(rows, rng);
@@ -245,6 +251,7 @@ pub struct MatrixOptions {
     pub fractional_speed: bool,
     pub fade: bool,
     pub depth: bool,
+    pub flash: bool,
     pub truecolor: bool,
     pub terminal_colors: TerminalColors,
     pub speed: u8,
@@ -361,8 +368,15 @@ impl MatrixField {
         let old_style = self.opts.old_style;
         let async_scroll = self.opts.async_scroll;
         let shimmer = self.opts.shimmer;
+        let flash = self.opts.flash;
 
         for col in &mut self.streams {
+            // Decay phosphor flash timers on every global frame tick so flashes stay
+            // crisp (~120ms) even on slow background columns.
+            for f in &mut col.flashes {
+                *f = f.saturating_sub(1);
+            }
+
             if async_scroll {
                 col.accum = col.accum.saturating_add(col.velocity);
                 if col.accum < VELOCITY_SCALE {
@@ -372,9 +386,9 @@ impl MatrixField {
             }
 
             if old_style {
-                step_old_style(col, rows, charset, shimmer, &mut self.rng);
+                step_old_style(col, rows, charset, shimmer, flash, &mut self.rng);
             } else {
-                step_modern(col, rows, charset, shimmer, &mut self.rng);
+                step_modern(col, rows, charset, shimmer, flash, &mut self.rng);
             }
         }
 
@@ -393,6 +407,7 @@ impl MatrixField {
         let bold_mode = self.opts.bold;
         let fade_enabled = self.opts.fade;
         let depth_enabled = self.opts.depth;
+        let flash_enabled = self.opts.flash;
         let truecolor = self.opts.truecolor;
         let term_colors = self.opts.terminal_colors;
         let bg_rgb = term_colors.bg_rgb();
@@ -453,6 +468,11 @@ impl MatrixField {
                     } else {
                         self.opts.color
                     };
+                    let flash_level = if flash_enabled {
+                        f32::from(col.flashes[row]) / f32::from(FLASH_TICKS)
+                    } else {
+                        0.0
+                    };
 
                     let (fg, intensity) = match (truecolor, term_colors.fg_rgb(cell_color)) {
                         (true, Some(rgb)) => shade_truecolor_cell(
@@ -463,6 +483,7 @@ impl MatrixField {
                             fade_enabled,
                             fade_t,
                             depth_gain,
+                            flash_level,
                             bold_mode,
                             col.bolds[row],
                         ),
@@ -472,6 +493,7 @@ impl MatrixField {
                             fade_enabled,
                             fade_t,
                             depth_gain,
+                            flash_level,
                             bold_mode,
                             col.bolds[row],
                         ),
@@ -604,6 +626,7 @@ fn shade_truecolor_cell(
     fade_enabled: bool,
     fade_t: f32,
     depth_gain: f32,
+    flash_level: f32,
     bold_mode: BoldMode,
     occasional_bold: bool,
 ) -> (Color, Intensity) {
@@ -638,14 +661,18 @@ fn shade_truecolor_cell(
     } else {
         1.0
     };
-    let gain = (trail_gain * depth_gain).clamp(0.03, 1.0);
-    let fg = blend_rgb(bg_rgb, base_rgb, gain, 0.0, light_bg);
+    let depth_flash = flash_level * depth_gain;
+    let gain = (trail_gain * depth_gain + 0.35 * depth_flash).clamp(0.03, 1.0);
+    let flash_mix = 0.38 * depth_flash;
+    let fg = blend_rgb(bg_rgb, base_rgb, gain, flash_mix, light_bg);
 
     let intensity = match bold_mode {
         BoldMode::All => Intensity::Bold,
         BoldMode::None => Intensity::Normal,
         BoldMode::Occasional => {
-            if occasional_bold && trail_gain >= 0.55 && depth_gain >= 0.65 {
+            if (flash_level >= 0.5 && depth_gain >= 0.56)
+                || (occasional_bold && trail_gain >= 0.55 && depth_gain >= 0.65)
+            {
                 Intensity::Bold
             } else {
                 Intensity::Normal
@@ -655,12 +682,14 @@ fn shade_truecolor_cell(
     (fg, intensity)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shade_ansi_cell(
     body_color: Color,
     is_head: bool,
     fade_enabled: bool,
     fade_t: f32,
     depth_gain: f32,
+    flash_level: f32,
     bold_mode: BoldMode,
     occasional_bold: bool,
 ) -> (Color, Intensity) {
@@ -674,6 +703,22 @@ fn shade_ansi_cell(
             Intensity::Bold
         };
         return (Color::White, intensity);
+    }
+
+    if flash_level > 0.0 {
+        let intensity = match bold_mode {
+            BoldMode::All => Intensity::Bold,
+            BoldMode::None => Intensity::Normal,
+            BoldMode::Occasional => {
+                if depth_gain < 0.56 {
+                    // Lift Dim background trails to Normal without exceeding their Normal head.
+                    Intensity::Normal
+                } else {
+                    Intensity::Bold
+                }
+            }
+        };
+        return (body_color, intensity);
     }
 
     let is_dim = (fade_enabled && fade_t < 0.38) || depth_gain < 0.56;
@@ -764,6 +809,7 @@ fn step_modern(
     rows: usize,
     charset: Charset,
     shimmer: ShimmerMode,
+    flash: bool,
     rng: &mut fastrand::Rng,
 ) {
     // 1. Collect contiguous active runs (top..=bottom) from top to bottom.
@@ -793,6 +839,7 @@ fn step_modern(
             col.glyphs[next_y] = Some(charset.random_char(rng));
             col.heads[next_y] = true;
             col.bolds[next_y] = rng.u8(0..4) == 0;
+            col.flashes[next_y] = 0;
             col.rainbow_colors[next_y] = random_rainbow_color(rng);
         } else if was_head {
             let run_len = bottom - top + 1;
@@ -803,16 +850,22 @@ fn step_modern(
             };
         }
 
-        // Shimmer: periodically mutate characters inside the falling trail.
+        // Shimmer: periodically mutate characters inside the falling trail, optionally
+        // triggering a brief phosphor flash on the mutated cell.
         let mutate_period = match shimmer {
             ShimmerMode::Subtle => Some(24),
             ShimmerMode::Intense => Some(8),
             ShimmerMode::Off => None,
         };
         if let Some(period) = mutate_period {
-            for glyph in &mut col.glyphs[top..=bottom] {
+            for row in top..=bottom {
                 if rng.u8(0..period) == 0 {
-                    *glyph = Some(charset.random_char(rng));
+                    let prev = col.glyphs[row];
+                    let next = charset.random_char(rng);
+                    col.glyphs[row] = Some(next);
+                    if flash && prev != Some(next) {
+                        col.flashes[row] = FLASH_TICKS;
+                    }
                 }
             }
         }
@@ -828,6 +881,7 @@ fn step_modern(
             col.glyphs[top] = None;
             col.heads[top] = false;
             col.bolds[top] = false;
+            col.flashes[top] = 0;
         }
     }
 
@@ -845,6 +899,7 @@ fn step_modern(
             col.glyphs[0] = Some(charset.random_char(rng));
             col.heads[0] = true;
             col.bolds[0] = rng.u8(0..4) == 0;
+            col.flashes[0] = 0;
             col.rainbow_colors[0] = random_rainbow_color(rng);
             col.spawning_remaining = col.length.saturating_sub(1);
             if col.spawning_remaining == 0 {
@@ -859,6 +914,7 @@ fn step_old_style(
     rows: usize,
     charset: Charset,
     shimmer: ShimmerMode,
+    flash: bool,
     rng: &mut fastrand::Rng,
 ) {
     if rows == 0 {
@@ -870,6 +926,7 @@ fn step_old_style(
     for y in (1..rows).rev() {
         col.glyphs[y] = col.glyphs[y - 1];
         col.bolds[y] = col.bolds[y - 1];
+        col.flashes[y] = col.flashes[y - 1];
         col.rainbow_colors[y] = col.rainbow_colors[y - 1];
     }
 
@@ -889,11 +946,13 @@ fn step_old_style(
         col.spawning_remaining = col.old_remaining.max(0) as usize;
         col.glyphs[0] = Some(charset.random_char(rng));
         col.bolds[0] = rng.u8(0..4) == 0;
+        col.flashes[0] = 0;
         col.rainbow_colors[0] = random_rainbow_color(rng);
     } else {
         col.spawning_remaining = 0;
         col.glyphs[0] = None;
         col.bolds[0] = false;
+        col.flashes[0] = 0;
     }
 
     if col.glyphs[rows - 1].is_none() {
@@ -911,23 +970,30 @@ fn step_old_style(
         };
     }
 
-    // Apply shimmer mutation to occupied cells in old-style mode as well.
+    // In old-style mode, highlight the bottom-most cell of each contiguous run.
+    for y in 0..rows {
+        col.heads[y] = col.glyphs[y].is_some() && (y + 1 < rows && col.glyphs[y + 1].is_none());
+    }
+
+    // Apply shimmer mutation to trailing cells in old-style mode, skipping
+    // newly emitted row-0 cells and lead heads.
     let mutate_period = match shimmer {
         ShimmerMode::Subtle => Some(24),
         ShimmerMode::Intense => Some(8),
         ShimmerMode::Off => None,
     };
     if let Some(period) = mutate_period {
-        for glyph in &mut col.glyphs {
-            if glyph.is_some() && rng.u8(0..period) == 0 {
-                *glyph = Some(charset.random_char(rng));
+        let start_row = usize::from(col.old_emitting);
+        for y in start_row..rows {
+            if col.glyphs[y].is_some() && !col.heads[y] && rng.u8(0..period) == 0 {
+                let prev = col.glyphs[y];
+                let next = charset.random_char(rng);
+                col.glyphs[y] = Some(next);
+                if flash && prev != Some(next) {
+                    col.flashes[y] = FLASH_TICKS;
+                }
             }
         }
-    }
-
-    // In old-style mode, highlight the bottom-most cell of each contiguous run.
-    for y in 0..rows {
-        col.heads[y] = col.glyphs[y].is_some() && (y + 1 < rows && col.glyphs[y + 1].is_none());
     }
 }
 
@@ -945,6 +1011,7 @@ mod tests {
             fractional_speed: true,
             fade: true,
             depth: true,
+            flash: true,
             truecolor: true,
             terminal_colors: TerminalColors::default(),
             speed: 7,
@@ -1168,6 +1235,7 @@ mod tests {
             true,
             1.0,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1179,6 +1247,7 @@ mod tests {
             true,
             0.9,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1190,6 +1259,7 @@ mod tests {
             true,
             0.05,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1206,6 +1276,7 @@ mod tests {
             true,
             0.0,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1226,6 +1297,7 @@ mod tests {
             true,
             0.0,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1237,6 +1309,7 @@ mod tests {
             true,
             1.0,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1250,6 +1323,7 @@ mod tests {
             false,
             0.9,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1261,6 +1335,7 @@ mod tests {
             false,
             0.05,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1273,6 +1348,7 @@ mod tests {
             true,
             0.1,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1282,6 +1358,7 @@ mod tests {
             true,
             0.9,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1379,6 +1456,7 @@ mod tests {
             true,
             1.0,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1390,6 +1468,7 @@ mod tests {
             true,
             1.0,
             0.69,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1401,6 +1480,7 @@ mod tests {
             true,
             1.0,
             0.38,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1419,12 +1499,21 @@ mod tests {
             true,
             1.0,
             0.38,
+            0.0,
             BoldMode::All,
             false,
         );
         assert_eq!(all_bold_bg_head_int, Intensity::Bold);
-        let (ansi_all_bold_head, ansi_all_bold_int) =
-            shade_ansi_cell(Color::Green, true, true, 1.0, 0.38, BoldMode::All, false);
+        let (ansi_all_bold_head, ansi_all_bold_int) = shade_ansi_cell(
+            Color::Green,
+            true,
+            true,
+            1.0,
+            0.38,
+            0.0,
+            BoldMode::All,
+            false,
+        );
         assert_eq!(ansi_all_bold_head, Color::White);
         assert_eq!(ansi_all_bold_int, Intensity::Bold);
 
@@ -1436,6 +1525,7 @@ mod tests {
             false,
             0.7,
             1.0,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1447,6 +1537,7 @@ mod tests {
             false,
             0.7,
             0.38,
+            0.0,
             BoldMode::Occasional,
             false,
         );
@@ -1458,11 +1549,148 @@ mod tests {
             true,
             1.0,
             0.38,
+            0.0,
             BoldMode::Occasional,
             false,
         );
         assert_eq!(ansi_bg_head, Color::Green);
         assert_eq!(ansi_bg_head_int, Intensity::Normal);
+    }
+
+    #[test]
+    fn phosphor_flash_brightens_mutated_glyphs_and_respects_no_flash() {
+        fn luma(c: Color) -> u16 {
+            match c {
+                Color::Rgb { r, g, b } => u16::from(r) + u16::from(g) + u16::from(b),
+                other => panic!("expected Color::Rgb, got {other:?}"),
+            }
+        }
+
+        let (flashed, flash_int) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            true,
+            0.4,
+            0.7,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let (unflashed, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            true,
+            0.4,
+            0.7,
+            0.0,
+            BoldMode::Occasional,
+            false,
+        );
+        assert!(luma(flashed) > luma(unflashed));
+        assert_eq!(flash_int, Intensity::Bold);
+
+        // Background trail flashes are depth-attenuated so they stay dimmer/softer than their head.
+        let (bg_head, _) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            true,
+            true,
+            1.0,
+            0.38,
+            0.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let (bg_flashed, bg_flash_int) = shade_truecolor_cell(
+            (0, 0, 0),
+            false,
+            (0, 255, 70),
+            false,
+            true,
+            0.9,
+            0.38,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        assert!(luma(bg_flashed) < luma(bg_head));
+        assert_eq!(bg_flash_int, Intensity::Normal);
+
+        // ANSI flash lifts foreground to Bold and background Dim to Normal (not exceeding head).
+        let (_, ansi_fg_flash) = shade_ansi_cell(
+            Color::Green,
+            false,
+            true,
+            0.2,
+            1.0,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        let (_, ansi_bg_flash) = shade_ansi_cell(
+            Color::Green,
+            false,
+            true,
+            0.2,
+            0.38,
+            1.0,
+            BoldMode::Occasional,
+            false,
+        );
+        assert_eq!(ansi_fg_flash, Intensity::Bold);
+        assert_eq!(ansi_bg_flash, Intensity::Normal);
+
+        let mut opts = test_opts();
+        opts.shimmer = ShimmerMode::Intense;
+        opts.flash = true;
+        let mut field = MatrixField::with_seed(40, 24, opts, 33);
+        let mut saw_flash = false;
+        for _ in 0..50 {
+            field.step();
+            if field
+                .streams
+                .iter()
+                .any(|c| c.flashes.iter().any(|&f| f > 0))
+            {
+                saw_flash = true;
+                break;
+            }
+        }
+        assert!(
+            saw_flash,
+            "expected glyph mutation to trigger phosphor flash"
+        );
+
+        // Lambda mode never changes glyph identity, so it must not strobe with flashes.
+        let mut lambda_opts = test_opts();
+        lambda_opts.charset = Charset::Lambda;
+        lambda_opts.shimmer = ShimmerMode::Intense;
+        lambda_opts.flash = true;
+        let mut lambda = MatrixField::with_seed(20, 16, lambda_opts, 33);
+        for _ in 0..40 {
+            lambda.step();
+            assert!(lambda
+                .streams
+                .iter()
+                .all(|c| c.flashes.iter().all(|&f| f == 0)));
+        }
+
+        let mut no_flash_opts = test_opts();
+        no_flash_opts.shimmer = ShimmerMode::Intense;
+        no_flash_opts.flash = false;
+        let mut no_flash = MatrixField::with_seed(40, 24, no_flash_opts, 33);
+        for _ in 0..50 {
+            no_flash.step();
+            assert!(no_flash
+                .streams
+                .iter()
+                .all(|c| c.flashes.iter().all(|&f| f == 0)));
+        }
     }
 
     #[test]
